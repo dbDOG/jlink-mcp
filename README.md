@@ -1,33 +1,39 @@
-# jlink-mcp (Fork `0.8.0-fwdbg.2`)
+# jlink-mcp
 
 **English** | [简体中文](README.zh-CN.md)
 
-Source-only MIT fork of [Klievan/jlink-mcp](https://github.com/Klievan/jlink-mcp) (`v0.8.0`, commit `ad0c023946ee5400bf5a87f739bef0595cccef97`, `Copyright (c) 2026 The Sprk Factory`; modifications `Copyright (c) 2026 dbDOG`), maintained as the companion probe/GDB MCP server for [firmware-debug-agent](https://github.com/dbDOG/firmware-debug-agent).
+[![Release](https://img.shields.io/badge/fork-v0.8.0--fwdbg.2-4f46e5.svg)](https://github.com/dbDOG/jlink-mcp/releases)
+[![Upstream Base](https://img.shields.io/badge/upstream-Klievan%2Fjlink--mcp%20v0.8.0-64748b.svg)](https://github.com/Klievan/jlink-mcp)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a.svg)](LICENSE)
+[![Node.js 18+](https://img.shields.io/badge/node-18%2B-339933.svg)](https://nodejs.org/en/download)
 
-> **Important: Build From Source — Do Not Use `npx -y jlink-mcp`**
+**Purpose-built companion J-Link & GDB MCP server for [dbDOG/firmware-debug-agent](https://github.com/dbDOG/firmware-debug-agent).**
+
+This repository is a source-only MIT fork of [Klievan/jlink-mcp](https://github.com/Klievan/jlink-mcp) (`v0.8.0`, commit `ad0c023946ee5400bf5a87f739bef0595cccef97`, `Copyright (c) 2026 The Sprk Factory`; fork modifications `Copyright (c) 2026 dbDOG`). It extends upstream's 48-tool foundation to **49 tools** with reliability and hardware-safety improvements for AI-driven ARM Cortex-M debugging.
+
+> **Build From Source — Do Not Use `npx -y jlink-mcp`**
 >
-> Running `npx -y jlink-mcp` installs the **upstream `v0.8.0` package (48 tools)** from npm, **not** this fork (`0.8.0-fwdbg.2`, **49 tools**).
->
-> This fork is distributed **source-only on GitHub** (`"private": true`). **npm, MCP Registry, and prebuilt binary distributions are not provided.** Always build from source as shown below.
+> Running `npx -y jlink-mcp` installs the **upstream `v0.8.0` npm package (48 tools)**, not this fork (`0.8.0-fwdbg.2`, **49 tools**).
+> This fork is distributed **source-only on GitHub** (`"private": true`); no npm package or prebuilt binary is published.
 
----
+## Why This Fork (Upstream `v0.8.0` → `0.8.0-fwdbg.2`)
 
-## What Changed Over Upstream `v0.8.0` (48 → 49 Tools)
+| Area | Upstream `Klievan/jlink-mcp` (`v0.8.0`) | This Fork (`0.8.0-fwdbg.2`) |
+| --- | --- | --- |
+| **Registered MCP Tools** | 48 tools | **49 tools** (adds `gdb_short_halt_experiment`) |
+| **Cortex-M `DEMCR` Disarm** | Writes `DEMCR = 0` | Safe read-modify-write on `0xE000EDFC` (clears only `VC_CORERESET`, preserves `TRCENA` & `DWT->CYCCNT`) |
+| **Session Teardown** | Implicit detach / quit | Explicit `exitPolicy` (`leave-halted` \| `leave-running` \| `reset`), ordered `$D` detach without `$vKill`, `DisconnectHandoff` |
+| **GDB Server Startup** | Multi-retry / shared log | Single-shot (`maxAttempts=1`), unique SEGGER `-log` files, `lastStartDiagnostics` |
+| **Windows MI Interrupt** | `SIGINT` signaling | `set mi-async on` + `<token>-exec-interrupt` on active GDB PID, waits for real `*stopped` |
+| **Fault / Drop Handling** | Silent respawn / `JLinkExe` fallback | Event-driven `wait()`; reports honest `UNKNOWN` on crashes or dropped TCP links |
 
-Upstream `Klievan/jlink-mcp` provides the core SEGGER J-Link / OpenOCD / Black Magic MCP server, RTT streaming, CMSIS-SVD decoding, crash diagnosis, and GDB MI integration. This fork keeps that foundation intact and adds **6 targeted reliability and hardware-safety improvements** (full file-level details in [FORK_CHANGES.md](FORK_CHANGES.md)):
+Full file-level diff details are documented in [FORK_CHANGES.md](FORK_CHANGES.md).
 
-1. **Single-Shot GDB Server Startup & SEGGER `-log` Diagnostics** — `gdb_server_start` defaults to `maxAttempts=1` with unique non-overwriting SEGGER log filenames and surfaces `lastStartDiagnostics` in `gdb_server_status`.
-2. **Explicit Exit Policies & Safe Detach** — `gdb_disconnect` / `gdb_server_stop` accept `exitPolicy` (`leave-halted` | `leave-running` | `reset`), enforce ordered teardown (`stop RTT -> halt & verify -> clear breakpoints -> safe DEMCR RMW -> optional monitor go -> $D detach -> quit`), skip `quit` on failed detach to prevent `$vKill`, and propagate `DisconnectHandoff`.
-3. **Atomic Short-Halt Experiment (`gdb_short_halt_experiment`, 49th tool)** — Pre-warms GNU GDB MI before touching hardware, attaches cleanly, runs mandatory cleanup and `monitor go`, and measures real halt duration from SEGGER logs (`best-effort-soft-budget`).
-4. **Safe Cortex-M `DEMCR` Read-Modify-Write Disarm** — Replaces unconditional `DEMCR = 0` with RMW on `0xE000EDFC`, clearing only `VC_CORERESET` (bit 0) while preserving `DEMCR.TRCENA` (bit 24), `MON_*`, and `DWT->CYCCNT`.
-5. **Windows & Cross-Platform MI Async Interrupt** — Enables `set mi-async on` before `target remote`, interrupts via `<token>-exec-interrupt` on the same GDB PID and TCP connection, waits for a real `*stopped` event, and strictly forbids `ChildProcess.kill("SIGINT")` on Windows.
-6. **No Silent Reconnect & Event-Driven `wait()`** — Eliminates silent GDB respawn, `JLinkExe` fallback, and false `"CPU halted"` reporting on crashes, dropped TCP links, or timeouts.
-
-## Installing (Build From Source & Verify)
+## Installing
 
 Prerequisites: **Node.js 18+**, **npm** (network required for `npm ci`), **SEGGER J-Link Software Pack**, and **Arm GNU GDB (`arm-none-eabi-gdb`)**.
 
-Recommended sibling workspace layout when pairing with `firmware-debug-agent`:
+Recommended sibling layout when pairing with [dbDOG/firmware-debug-agent](https://github.com/dbDOG/firmware-debug-agent):
 
 ```text
 workspace/
@@ -35,21 +41,59 @@ workspace/
 └── jlink-mcp/
 ```
 
-From `workspace/`:
+Run from your chosen **parent directory** (creates `workspace/` if you do not have one yet; or run `git clone --branch v0.8.0-fwdbg.2 ...` directly inside your existing `workspace/`):
 
 ```powershell
-# 1. Clone this fork (network required; planned GitHub URL)
-git clone https://github.com/dbDOG/jlink-mcp.git
+# 1. Clone this fork at the official release tag (network required)
+mkdir workspace
+cd workspace
+git clone --branch v0.8.0-fwdbg.2 https://github.com/dbDOG/jlink-mcp.git
 cd jlink-mcp
 
-# 2. Install locked dependencies (network required) and compile TypeScript -> out/mcp/standalone.js
+# 2. Install locked dependencies (network required) and build out/mcp/standalone.js
 npm ci
 npm run build
 ```
 
-### Verify `initialize` Version & 49-Tool Contract
+### Register in Your MCP Client
 
-Run from `workspace/jlink-mcp/`. Sends `initialize`, sends `notifications/initialized`, requests `tools/list`, enforces a 10-second timeout, and exits `0` **only** when `version === "0.8.0-fwdbg.2"`, `toolCount === 49`, and `gdb_short_halt_experiment` is present.
+See [mcp-config.json](mcp-config.json) for a portable template:
+
+```json
+{
+  "mcpServers": {
+    "jlink-mcp": {
+      "command": "node",
+      "args": ["<PATH_TO_WORKSPACE>/jlink-mcp/out/mcp/standalone.js"],
+      "env": {
+        "JLINK_INSTALL_DIR": "<SEGGER_JLINK_DIR>",
+        "GDB_PATH": "<ARM_GNU_TOOLCHAIN_DIR>/bin/arm-none-eabi-gdb.exe",
+        "JLINK_INTERFACE": "SWD",
+        "JLINK_SPEED": "1000"
+      }
+    }
+  }
+}
+```
+
+Replace `<PATH_TO_WORKSPACE>`, `<SEGGER_JLINK_DIR>`, and `<ARM_GNU_TOOLCHAIN_DIR>` with your actual local paths (use `/` or escaped `\\` in JSON on Windows; drop `.exe` on Linux/macOS).
+
+> **Pairing with `firmware-debug-agent` (avoid Skill conflicts)**:
+> This fork still carries upstream's `skills/embedded-debugging/SKILL.md`. When using `jlink-mcp` with `firmware-debug-agent`, register **only** the MCP server (`out/mcp/standalone.js`) and do **not** simultaneously enable `skills/embedded-debugging`.
+
+### Verify `0.8.0-fwdbg.2` & 49-Tool Contract
+
+If you have `firmware-debug-agent` cloned alongside this repo, run from `workspace/jlink-mcp/` (replace `<MCP_CONFIG_JSON>` with your host's MCP config file path):
+
+```powershell
+cd ../firmware-debug-agent
+python -B scripts/check_dependencies.py --profile standard --runtime-probe --mcp-config "<MCP_CONFIG_JSON>" --trust-mcp-entry jlink-mcp
+```
+
+<details>
+<summary><strong>Standalone verification scripts (PowerShell &amp; Bash, no Python required)</strong></summary>
+
+Run from `workspace/jlink-mcp/`. Sends `initialize`, sends `notifications/initialized`, queries `tools/list`, enforces a 10-second timeout, and exits `0` only when `version === "0.8.0-fwdbg.2"`, `toolCount === 49`, and `gdb_short_halt_experiment` is present.
 
 **Windows PowerShell (5.1 / 7+):**
 
@@ -125,34 +169,22 @@ p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", para
 EOF
 ```
 
-## MCP Client Configuration
-
-See [mcp-config.json](mcp-config.json) for a local source-build template:
-
-```json
-{
-  "mcpServers": {
-    "jlink-mcp": {
-      "command": "node",
-      "args": ["<PATH_TO_WORKSPACE>/jlink-mcp/out/mcp/standalone.js"],
-      "env": {
-        "JLINK_INSTALL_DIR": "<SEGGER_JLINK_DIR>",
-        "GDB_PATH": "<ARM_GNU_TOOLCHAIN_DIR>/bin/arm-none-eabi-gdb.exe",
-        "JLINK_INTERFACE": "SWD",
-        "JLINK_SPEED": "1000"
-      }
-    }
-  }
-}
-```
-
-### Pairing With `firmware-debug-agent`
-
-This repository still contains upstream's bundled `skills/embedded-debugging/SKILL.md`. **When using `jlink-mcp` with `firmware-debug-agent`, register only the MCP server (`out/mcp/standalone.js`) and do not simultaneously enable `skills/embedded-debugging`**, to avoid Skill routing conflicts with `firmware-debug-workflow` and `firmware-debug-gdb`.
+</details>
 
 ## Tools (49)
 
-All 49 tools registered in [src/mcp/server.ts](src/mcp/server.ts) (48 upstream `v0.8.0` tools + `gdb_short_halt_experiment`). Click any group below to inspect each tool's hardware access and target-state / write impact.
+All 49 tools registered in [src/mcp/server.ts](src/mcp/server.ts) (48 upstream `v0.8.0` tools + `gdb_short_halt_experiment`). Summary by category:
+
+| Category | Count | Key Tools |
+| --- | :---: | --- |
+| 1. Discovery & Runtime Config | 8 | `list_devices`, `check_setup`, `search_devices`, `set_device`, `set_svd_path` |
+| 2. GDB Server, MI Session & Short-Halt | 10 | `gdb_server_start`, `gdb_connect`, `gdb_load`, `gdb_backtrace`, `gdb_disconnect`, `gdb_short_halt_experiment` |
+| 3. Target Inspection, Crash & SVD | 9 | `snapshot`, `diagnose_crash`, `read_registers`, `read_memory`, `read_peripheral` |
+| 4. Execution, Breakpoints, Flash & Raw Probe | 11 | `halt`, `resume`, `reset`, `set_breakpoint`, `clear_breakpoints`, `flash`, `erase`, `probe_command` |
+| 5. SEGGER RTT Streaming & Control | 7 | `rtt_connect`, `rtt_read`, `rtt_search`, `rtt_send`, `rtt_status` |
+| 6. RTT Telnet Proxy | 4 | `telnet_proxy_start`, `telnet_proxy_stop`, `telnet_proxy_status`, `telnet_proxy_read` |
+
+Expand any group below for the complete 49-tool reference with hardware access and target-state impact:
 
 <details>
 <summary><strong>1. Discovery &amp; Runtime Configuration (8 tools)</strong></summary>
@@ -251,19 +283,16 @@ All 49 tools registered in [src/mcp/server.ts](src/mcp/server.ts) (48 upstream `
 
 </details>
 
-## Verification Scope & Known Limitations
+## Verification Scope & Safety Boundaries
 
-- **Offline tests (`[Offline Verified]`)**: `408/408` unit tests and `14/14` Windows GNU GDB loopback RSP integration tests reported passing in acceptance testing.
-- **Hardware testing (`[Reference Bench Verified]`)**: Tested on a **single** Windows + ARM Cortex-M4 + J-Link SWD reference bench using historical internal test build `0.8.0-local.2-rc.1` (do not assume freshly rebuilt `0.8.0-fwdbg.2` artifacts are directly bench-tested until re-run on your own target).
-- **Safety boundary**: Ordered teardown and `DEMCR` RMW reduce debugging hazards, but cannot guarantee safe recovery for every target device in all hardware or firmware conditions. Always isolate hazardous physical loads before halting, resetting, or flashing.
-- **Not yet verified / limitations**: Other MCUs, probes (OpenOCD/Black Magic), Linux/macOS live hardware runs, `exitPolicy: "reset"` on hardware, and cross-process OS atomic probe mutexes across independent server instances or external IDEs.
+- **Offline tests (`[Offline Verified]`)**: `408/408` unit tests and `14/14` Windows GNU GDB loopback RSP integration tests passed in release verification.
+- **Hardware testing (`[Reference Bench Verified]`)**: Verified on a **single** Windows + ARM Cortex-M4 + J-Link SWD reference bench using an equivalent pre-release build whose bundled `standalone.js` matches a fresh build of `0.8.0-fwdbg.2`. Freshly built `0.8.0-fwdbg.2` artifacts should be verified on your own target before production use.
+- **Safety boundary**: Ordered teardown and safe `DEMCR` RMW reduce debugging hazards, but cannot guarantee safe recovery for every target device in all hardware or firmware conditions. Always isolate hazardous physical loads before halting, resetting, or flashing.
+- **Known limitations**: Other MCUs, probes (OpenOCD / Black Magic), Linux/macOS live hardware runs, `exitPolicy: "reset"` on hardware, and cross-process OS atomic probe mutexes across independent server instances or external IDEs are not yet verified.
 
-## License, Package Identity & Reporting
+## License, Upstream Attribution & Feedback
 
-- Upstream MIT copyright and license terms are preserved verbatim in [LICENSE](LICENSE) (`Copyright (c) 2026 The Sprk Factory`), with fork modifications under `Modifications Copyright (c) 2026 dbDOG`.
-- Fork identity fields in `package.json` (`"private": true`), `server.json`, and `.claude-plugin/` use `dbDOG` (`io.github.dbDOG/jlink-mcp`) without impersonating upstream `Klievan`. Internal `"name": "jlink-mcp"` is retained strictly because `src/utils/version.ts` validates it at runtime.
-- **Bug reports**: Use [GitHub Issues](https://github.com/dbDOG/jlink-mcp/issues) (no personal email is published).
-- **Security reports**: Use GitHub **Private Vulnerability Reporting** on `https://github.com/dbDOG/jlink-mcp` (requires enabling the feature on the repository once hosted).
-- Bundled runtime dependency notice (if you produce an `esbuild` bundle): includes `MIT`, `BSD-3-Clause` (`fast-uri`), `ISC` (`zod-to-json-schema`), and `BlueOak-1.0.0` (`sax`).
-
-For full upstream documentation and historical changelog, see [CHANGELOG.md](CHANGELOG.md) and the upstream repository [Klievan/jlink-mcp](https://github.com/Klievan/jlink-mcp).
+- **License**: Upstream MIT terms are preserved verbatim in [LICENSE](LICENSE) (`Copyright (c) 2026 The Sprk Factory`), with fork modifications under `Modifications Copyright (c) 2026 dbDOG`.
+- **Upstream project**: [Klievan/jlink-mcp](https://github.com/Klievan/jlink-mcp) (see [CHANGELOG.md](CHANGELOG.md) and [FORK_CHANGES.md](FORK_CHANGES.md)).
+- **Feedback**: Issues for this companion fork are currently tracked in the main repository's [GitHub Issues](https://github.com/dbDOG/firmware-debug-agent/issues). For security or hardware-safety defects, see [SECURITY.md](https://github.com/dbDOG/firmware-debug-agent/blob/main/SECURITY.md) before posting sensitive details.
+- **Bundled runtime dependency notice** (if producing an `esbuild` bundle): includes `MIT`, `BSD-3-Clause` (`fast-uri`), `ISC` (`zod-to-json-schema`), and `BlueOak-1.0.0` (`sax`).
