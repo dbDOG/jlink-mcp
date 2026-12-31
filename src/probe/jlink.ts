@@ -1,6 +1,19 @@
 import { spawn } from "child_process";
-import { ProbeBackend, ProbeState, ProbeErrorCode, CommandResult, GDBServerInfo, parseLittleEndian32 } from "./backend";
-import { ProcessManager } from "../utils/process-manager";
+import { StringDecoder } from "string_decoder";
+import {
+  ProbeBackend,
+  ProbeState,
+  ProbeErrorCode,
+  CommandResult,
+  GDBServerInfo,
+  GDBServerStopResult,
+  StartGDBServerOptions,
+  GDBServerStartupFailureKind,
+  GDBServerAttemptDiagnostics,
+  GDBServerLaunchDiagnostics,
+  parseLittleEndian32,
+} from "./backend";
+import { ProcessManager, ManagedProcess, ProcessTerminationResult } from "../utils/process-manager";
 import { log, logError, logRaw } from "../utils/logger";
 import * as path from "path";
 import * as fs from "fs";
@@ -34,9 +47,129 @@ export interface JLinkConfig {
    */
   rttControlBlockAddress?: number;
   swoTelnetPort: number;
+  /** Maximum launch attempts for startGDBServer (integer in [1, 5], default 1). */
+  gdbServerMaxAttempts?: number;
+  /** Readiness timeout per GDB server start attempt in ms (default 15000). */
+  gdbServerReadyTimeoutMs?: number;
+  /** Delay between retry attempts in ms when maxAttempts > 1 (default 1500). */
+  gdbServerRetryDelayMs?: number;
+  /** Grace wait for process self-exit after a fatal line in ms (default 250). */
+  gdbServerErrorExitGraceMs?: number;
+  /** Per-signal timeout when terminating an uncooperative GDB server process (default 1500). */
+  gdbServerCleanupTimeoutMs?: number;
+  /** Enable SEGGER `-log` file output to a unique filename (default false). */
+  gdbServerLogEnabled?: boolean;
+  /** Directory for SEGGER `-log` files (defaults to tmpdir/jlink-mcp-gdb-logs when enabled). */
+  gdbServerLogDir?: string;
 }
 
 const GDB_SERVER_PROCESS = "jlink-gdb-server";
+export const MAX_GDB_SERVER_ATTEMPTS = 5;
+const MAX_GDB_OUTPUT_LINES = 1000;
+const MAX_ATTEMPT_TEXT_CHARS = 65536;
+const DEFAULT_READY_TIMEOUT_MS = 15000;
+const DEFAULT_RETRY_DELAY_MS = 1500;
+const DEFAULT_ERROR_EXIT_GRACE_MS = 250;
+const DEFAULT_CLEANUP_TIMEOUT_MS = 1500;
+
+export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** Validate integer configuration bounds explicitly; never coerce invalid numbers via `||`. */
+export function validateBoundedIntOption(
+  name: string,
+  raw: unknown,
+  min: number,
+  max: number,
+  defaultValue: number
+): ValidationResult<number> {
+  if (raw === undefined) return { ok: true, value: defaultValue };
+  if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < min || raw > max) {
+    return {
+      ok: false,
+      error: `Invalid ${name}=${JSON.stringify(raw)}; expected integer between ${min} and ${max}`,
+    };
+  }
+  return { ok: true, value: raw };
+}
+
+export function validateMaxGdbServerAttempts(raw: unknown, defaultValue = 1): ValidationResult<number> {
+  return validateBoundedIntOption("gdbServerMaxAttempts", raw, 1, MAX_GDB_SERVER_ATTEMPTS, defaultValue);
+}
+
+interface ClassificationResult {
+  kind: "ready" | Exclude<GDBServerStartupFailureKind, "invalid_config" | "spawn_error" | "timeout" | "cleanup_failed">;
+  retryable: boolean;
+  detail: string;
+}
+
+/**
+ * Classify JLinkGDBServerCL combined stdout/stderr output without letting TCP
+ * port binding masquerade as a ready target connection.
+ */
+export function classifyGdbServerOutput(stdoutText: string, stderrText: string): ClassificationResult | null {
+  const combined = [stdoutText, stderrText].filter(Boolean).join("\n");
+  if (!combined.trim()) return null;
+
+  // 1. Parameter / command-line parse errors
+  const argMatch = combined.match(
+    /((?:WARNING|ERROR)\s*:\s*(?:Unknown command line parameter|Unknown option|Invalid command line|Missing (?:parameter|argument|value)|Unrecognized (?:option|parameter)|Unknown device)[^\n]*|Unknown command line parameter[^\n]*|Unknown device[^\n]*|Device\s+["']?[^"'\n]+["']?\s+(?:is\s+)?not supported[^\n]*|Invalid (?:target\s+)?(?:interface|speed)[^\n]*)/i
+  );
+  if (argMatch) {
+    return { kind: "arg_error", retryable: false, detail: argMatch[1].trim() };
+  }
+
+  // 2. TCP port already bound / in use
+  const portMatch = combined.match(
+    /((?:ERROR\s*:\s*)?(?:Can(?:not|'t|\s+not)|Could not|Failed to)\s+(?:open|bind)\s+(?:TCP\/IP\s+)?port[^\n]*|Listening on TCP\/IP port \d+ failed[^\n]*|Opening GDB (?:connection )?socket failed[^\n]*|(?:TCP\/IP\s+)?port\s+\d+\s+(?:is\s+)?already in use[^\n]*|Address already in use[^\n]*|Only one usage of each socket address[^\n]*|EADDRINUSE[^\n]*)/i
+  );
+  if (portMatch) {
+    return { kind: "port_in_use", retryable: false, detail: portMatch[1].trim() };
+  }
+
+  // 3. Probe missing / DLL failure / requested serial absent
+  const probeMissingMatch = combined.match(
+    /((?:ERROR\s*:\s*)?(?:Failed to open DLL|No emulators? found|No J-Link(?:[^\n]*)?found|Emulator with (?:S\/N|serial(?: number)?)[^\n]*not found|Connecting to J-Link[^\n]*FAILED:[^\n]*could not find)[^\n]*)/i
+  );
+  if (probeMissingMatch) {
+    return { kind: "probe_not_found", retryable: false, detail: probeMissingMatch[1].trim() };
+  }
+
+  // 4. Probe contended / held by another process
+  const busyMatch = combined.match(
+    /(Connecting to J-Link failed[^\n]*|Could not connect to J-Link[^\n]*|Can ?not open J-Link[^\n]*|J-Link (?:is )?already in use[^\n]*|USB (?:communication|device)[^\n]*(?:busy|in use)[^\n]*)/i
+  );
+  if (busyMatch) {
+    return { kind: "probe_busy", retryable: true, detail: busyMatch[1].trim() };
+  }
+
+  // 5. Target SWD/JTAG connection error (never confuse normal "Target voltage: 3.31 V" with low voltage!)
+  const targetMatch = combined.match(
+    /((?:ERROR\s*:\s*)?(?:Could not connect to target\.?|Target connection failed\.?|Cannot connect to target\.?|Failed to connect to target[^\n]*|InitTarget\(\) returned error[^\n]*|No target voltage[^\n]*|Target voltage (?:is )?too low[^\n]*|Could not find core[^\n]*))/i
+  );
+  if (targetMatch) {
+    return { kind: "target_error", retryable: false, detail: targetMatch[1].trim() };
+  }
+
+  // 6. Readiness banner (strictly emitted only after target connection succeeds)
+  if (/waiting for gdb connection/i.test(combined)) {
+    return { kind: "ready", retryable: false, detail: "ready" };
+  }
+
+  return null;
+}
+
+function appendBoundedText(current: string, addition: string, maxChars = MAX_ATTEMPT_TEXT_CHARS): string {
+  const next = current + addition;
+  if (next.length <= maxChars) return next;
+  const marker = "\n...[truncated]...\n";
+  const tailLen = maxChars - marker.length;
+  return marker + next.slice(-Math.max(1024, tailLen));
+}
+
+function isProcessExited(proc: { exitCode?: number | null; signalCode?: string | null }): boolean {
+  return (proc.exitCode !== undefined && proc.exitCode !== null) ||
+    (proc.signalCode !== undefined && proc.signalCode !== null);
+}
 
 // Lines that are JLink connection boilerplate
 const BOILERPLATE_PATTERNS = [
@@ -102,6 +235,8 @@ export class JLinkBackend extends ProbeBackend {
   private deviceCatalog: SupportedDevice[] | null = null;
 
   private gdbOutputBuffer: string[] = [];
+  private lastGdbStartDiagnostics: GDBServerLaunchDiagnostics | null = null;
+  private gdbServerStarting = false;
 
   constructor(config: Partial<JLinkConfig>, processManager: ProcessManager) {
     super();
@@ -116,6 +251,13 @@ export class JLinkBackend extends ProbeBackend {
       rttTelnetPort: config.rttTelnetPort || 19021,
       rttControlBlockAddress: config.rttControlBlockAddress,
       swoTelnetPort: config.swoTelnetPort || 2332,
+      gdbServerMaxAttempts: config.gdbServerMaxAttempts,
+      gdbServerReadyTimeoutMs: config.gdbServerReadyTimeoutMs,
+      gdbServerRetryDelayMs: config.gdbServerRetryDelayMs,
+      gdbServerErrorExitGraceMs: config.gdbServerErrorExitGraceMs,
+      gdbServerCleanupTimeoutMs: config.gdbServerCleanupTimeoutMs,
+      gdbServerLogEnabled: config.gdbServerLogEnabled,
+      gdbServerLogDir: config.gdbServerLogDir,
     };
   }
 
@@ -292,6 +434,30 @@ export class JLinkBackend extends ProbeBackend {
   // session exists). Set `JLINK_MCP_GDB_ROUTING=0` to force the legacy
   // JLinkExe path unconditionally.
 
+  /**
+   * True when a previously active GDB session died unexpectedly or lost its
+   * remote link. In that state, control commands MUST NOT silently fall back
+   * to JLinkExe or respawn a brand-new GDB process behind the caller's back.
+   */
+  private hasBrokenGdbSession(): boolean {
+    const optOut = process.env.JLINK_MCP_GDB_ROUTING;
+    if (optOut === "0" || optOut?.toLowerCase() === "false") return false;
+    const bridge = this.gdbBridge;
+    if (!bridge || bridge.isConnected()) return false;
+    const reason = bridge.getDisconnectReason?.();
+    return reason === "unexpected_exit" || reason === "remote_lost" || reason === "disconnect_failed";
+  }
+
+  private brokenGdbSessionResult(operation: string): CommandResult {
+    const reason = this.gdbBridge?.getDisconnectReason?.() ?? "unknown";
+    return {
+      success: false,
+      rawOutput: "",
+      output: "",
+      error: `Refusing ${operation}: GDB session lost (${reason}); silent reconnect and JLinkExe fallback are forbidden (target state: unknown).`,
+    };
+  }
+
   /** True when we should prefer the GDB bridge over spawning JLinkExe. */
   private useGdb(): boolean {
     const optOut = process.env.JLINK_MCP_GDB_ROUTING;
@@ -326,8 +492,12 @@ export class JLinkBackend extends ProbeBackend {
   }
 
   /** Wrap a GDB command result in the shared `CommandResult` shape. */
-  private async runViaGdb(cmd: string, timeoutMs: number = 10000): Promise<CommandResult> {
-    const r = await this.gdbBridge!.command(cmd, timeoutMs);
+  private async runViaGdb(
+    cmd: string,
+    timeoutMs: number = 10000,
+    options?: { allowReconnect?: boolean; throttleMs?: number }
+  ): Promise<CommandResult> {
+    const r = await this.gdbBridge!.command(cmd, timeoutMs, options);
     return {
       success: r.success,
       rawOutput: r.output,
@@ -336,42 +506,201 @@ export class JLinkBackend extends ProbeBackend {
     };
   }
 
+  /**
+   * Parse GDB `x/<N>wx` output lines into unsigned 32-bit integers in address order.
+   */
+  static parseGdbWordDump(raw: string): number[] {
+    const words: number[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx < 0) continue;
+      const addrPart = trimmed.slice(0, colonIdx).trim();
+      if (!/^0x[0-9a-fA-F]+(?:\s+<[^>]+>)?$/.test(addrPart)) continue;
+      const dataPart = trimmed.slice(colonIdx + 1);
+      const matches = dataPart.match(/\b0x([0-9a-fA-F]{1,8})\b/g);
+      if (!matches) continue;
+      for (const tok of matches) {
+        words.push(parseInt(tok, 16) >>> 0);
+      }
+    }
+    return words;
+  }
+
+  override async verifyHaltedWithOptions(
+    options?: { allowReconnect?: boolean; throttleMs?: number }
+  ): Promise<boolean | undefined> {
+    if (!this.useGdb()) {
+      return this.verifyHalted();
+    }
+    // Check DHCSR.S_HALT (bit 17 at 0xE000EDF0) directly via single-word read
+    const res = await this.readWordsWithOptions(0xe000edf0, 1, options);
+    if (!res.success || res.words.length < 1) {
+      return undefined;
+    }
+    return ((res.words[0] & (1 << 17)) >>> 0) !== 0;
+  }
+
+  override async resumeNonBlockingWithOptions(
+    options?: { allowReconnect?: boolean; throttleMs?: number; timeoutMs?: number }
+  ): Promise<CommandResult> {
+    if (!this.useGdb()) {
+      return this.resumeNonBlocking();
+    }
+    return this.runViaGdb("monitor go", options?.timeoutMs ?? 5000, options);
+  }
+
+  override async haltWithOptions(
+    options?: { allowReconnect?: boolean; throttleMs?: number; timeoutMs?: number }
+  ): Promise<CommandResult> {
+    if (this.hasBrokenGdbSession()) {
+      return this.brokenGdbSessionResult("halt");
+    }
+    if (!this.useGdb()) {
+      return this.halt();
+    }
+    const bridge = this.gdbBridge!;
+    const timeoutMs = options?.timeoutMs ?? 5000;
+    const wasRunning = bridge.isTargetRunning?.() === true;
+    if (bridge.interrupt) {
+      const intr = await bridge.interrupt(timeoutMs);
+      if (intr.success) {
+        return {
+          success: true,
+          rawOutput: intr.output,
+          output: intr.output,
+        };
+      }
+      // Never fall back to monitor halt (or silent reconnect) when GDB died,
+      // disconnected, or failed to stop an actively running target.
+      if (!bridge.isConnected() || wasRunning || bridge.isTargetRunning?.() === true) {
+        return {
+          success: false,
+          rawOutput: "",
+          output: "",
+          error: intr.error || "Failed to interrupt running target via GDB (target state: unknown)",
+        };
+      }
+    }
+    return this.runViaGdb("monitor halt", timeoutMs, { ...options, allowReconnect: false });
+  }
+
+  override async writeMemoryWithOptions(
+    address: number,
+    value: number,
+    options?: { allowReconnect?: boolean; throttleMs?: number }
+  ): Promise<CommandResult> {
+    if (!this.useGdb()) {
+      return this.writeMemory(address, value);
+    }
+    return this.runViaGdb(
+      `set {unsigned int}0x${(address >>> 0).toString(16)} = 0x${(value >>> 0).toString(16)}`,
+      5000,
+      options
+    );
+  }
+
+  override async readWordsWithOptions(
+    address: number,
+    wordCount: number,
+    options?: { allowReconnect?: boolean; throttleMs?: number }
+  ): Promise<{ success: boolean; words: number[]; rawOutput: string; error?: string }> {
+    if (!this.useGdb()) {
+      return super.readWordsWithOptions(address, wordCount, options);
+    }
+    const r = await this.runViaGdb(
+      `x/${wordCount}wx 0x${(address >>> 0).toString(16)}`,
+      5000,
+      options
+    );
+    const words = r.success ? JLinkBackend.parseGdbWordDump(r.rawOutput || r.output) : [];
+    if (!r.success || words.length < wordCount) {
+      return {
+        success: false,
+        words: words.slice(0, wordCount),
+        rawOutput: r.rawOutput,
+        error: r.error || `Expected ${wordCount} 32-bit word(s) at 0x${(address >>> 0).toString(16)}, parsed ${words.length}`,
+      };
+    }
+    return {
+      success: true,
+      words: words.slice(0, wordCount),
+      rawOutput: r.rawOutput,
+    };
+  }
+
+  override async clearBreakpointsWithOptions(
+    options?: { allowReconnect?: boolean; throttleMs?: number; timeoutMs?: number }
+  ): Promise<CommandResult> {
+    if (!this.useGdb()) {
+      return this.clearBreakpoints();
+    }
+    return this.runViaGdb("delete breakpoints", options?.timeoutMs ?? 5000, options);
+  }
+
   async getDeviceInfo(): Promise<CommandResult> {
     if (this.useGdb()) return this.runViaGdb("info registers");
     return this.withPreflight("getDeviceInfo", () => this.execRaw(["halt", "regs"]));
   }
   async halt(): Promise<CommandResult> {
+    if (this.hasBrokenGdbSession()) {
+      return this.brokenGdbSessionResult("halt");
+    }
     if (this.useGdb()) {
-      // Halt out-of-band, not through the command channel.
-      //
-      // The J-Link GDB Server is a synchronous remote, so while the target
-      // runs GDB sits in its resume loop and stops reading stdin altogether.
-      // A halt typed as a command — `interrupt` or `monitor halt` — is never
-      // read, and just times out. Confirmed on hardware: after one `continue`
-      // the GDB server logged nothing further, and every subsequent command
-      // sat for the full client timeout. SIGINT is the only channel GDB is
-      // still listening on.
-      const bridge = this.gdbBridge;
-      if (bridge?.interrupt) {
+      const bridge = this.gdbBridge!;
+      const wasRunning = bridge.isTargetRunning?.() === true;
+      if (bridge.interrupt) {
         const r = await bridge.interrupt(5000);
         if (r.success) {
           return { success: true, rawOutput: r.output, output: r.output, error: r.error };
         }
+        // Never mask interrupt failure, GDB crash, or timeout by falling back to
+        // monitor halt with auto-reconnect or JLinkExe!
+        if (!bridge.isConnected() || wasRunning || bridge.isTargetRunning?.() === true) {
+          return {
+            success: false,
+            rawOutput: "",
+            output: "",
+            error: r.error || "Failed to interrupt running target via GDB (target state: unknown)",
+          };
+        }
       }
-      // No out-of-band channel, or it failed: the target is most likely
-      // already stopped, where `monitor halt` is both safe and sufficient.
-      return this.runViaGdb("monitor halt", 5000);
+      // Bridge is still live and target was not marked running (e.g. non-interrupt
+      // bridge or already-halted state): allow single non-reconnecting monitor halt.
+      return this.runViaGdb("monitor halt", 5000, { allowReconnect: false });
     }
     return this.withPreflight("halt", () => this.execRaw(["halt"]));
   }
   async resume(): Promise<CommandResult> {
+    if (this.hasBrokenGdbSession()) {
+      return this.brokenGdbSessionResult("resume");
+    }
     if (this.useGdb()) {
-      // Kick the target running but don't block waiting for a stop event
-      // — resume is fire-and-forget. Short timeout so callers see prompt
-      // return.
-      return this.runViaGdb("continue", 500);
+      // Kick the target running without blocking indefinitely — resume is fire-and-forget.
+      return this.runViaGdb("continue", 500, { allowReconnect: false });
     }
     return this.withPreflight("resume", () => this.execRaw(["go"]));
+  }
+  async resumeNonBlocking(): Promise<CommandResult> {
+    if (this.hasBrokenGdbSession()) {
+      return this.brokenGdbSessionResult("resumeNonBlocking");
+    }
+    if (!this.useGdb()) {
+      return {
+        success: false,
+        rawOutput: "",
+        output: "",
+        error: "GDB session is not connected; refusing non-blocking resume outside active GDB control",
+      };
+    }
+    return this.runViaGdb("monitor go", 5000, { allowReconnect: false });
+  }
+  async verifyHalted(): Promise<boolean | undefined> {
+    if (!this.useGdb()) return undefined;
+    const dhcsr = await this.readWord32(0xe000edf0);
+    if (dhcsr === null) return undefined;
+    // Cortex-M DHCSR.S_HALT (bit 17).
+    return (dhcsr & 0x00020000) !== 0;
   }
   /**
    * Reset the target, optionally leaving it stopped at the reset vector.
@@ -423,15 +752,18 @@ export class JLinkBackend extends ProbeBackend {
       //
       // halt() goes out of band over SIGINT, which is the only channel a
       // synchronous remote is still listening on.
-      await this.halt();
-
-      if (halt) {
-        return this.verifyResetHalt(await this.runViaGdb(mon, 8000));
+      const halted = await this.halt();
+      if (!halted.success) {
+        return halted;
       }
 
-      const reset = await this.runViaGdb(mon, 8000);
+      if (halt) {
+        return this.verifyResetHalt(await this.runViaGdb(mon, 8000, { allowReconnect: false }));
+      }
+
+      const reset = await this.runViaGdb(mon, 8000, { allowReconnect: false });
       if (!reset.success) return reset;
-      const go = await this.runViaGdb("monitor go", 5000);
+      const go = await this.runViaGdb("monitor go", 5000, { allowReconnect: false });
       return {
         success: go.success,
         rawOutput: [reset.rawOutput, go.rawOutput].filter(Boolean).join("\n"),
@@ -526,7 +858,8 @@ export class JLinkBackend extends ProbeBackend {
     };
   }
   async step(): Promise<CommandResult> {
-    if (this.useGdb()) return this.runViaGdb("stepi", 5000);
+    if (this.hasBrokenGdbSession()) return this.brokenGdbSessionResult("step");
+    if (this.useGdb()) return this.runViaGdb("stepi", 5000, { allowReconnect: false });
     return this.withPreflight("step", () => this.execRaw(["halt", "s"]));
   }
 
@@ -555,10 +888,12 @@ export class JLinkBackend extends ProbeBackend {
     return this.withPreflight("readMemory", () => this.execRaw([cmd]));
   }
   async writeMemory(address: number, value: number): Promise<CommandResult> {
+    const addrHex = (address >>> 0).toString(16);
+    const valHex = (value >>> 0).toString(16);
     if (this.useGdb()) {
-      return this.runViaGdb(`set {unsigned int}0x${address.toString(16)} = 0x${value.toString(16)}`, 5000);
+      return this.runViaGdb(`set {unsigned int}0x${addrHex} = 0x${valHex}`, 5000);
     }
-    return this.withPreflight("writeMemory", () => this.execRaw([`w4 0x${address.toString(16)}, 0x${value.toString(16)}`]));
+    return this.withPreflight("writeMemory", () => this.execRaw([`w4 0x${addrHex}, 0x${valHex}`]));
   }
 
   async readAllRegisters(): Promise<CommandResult> {
@@ -681,11 +1016,8 @@ export class JLinkBackend extends ProbeBackend {
 
   // ── GDB Server ───────────────────────────────────────────────────
 
-  async startGDBServer(): Promise<{ success: boolean; message: string }> {
-    if (this.processManager.get(GDB_SERVER_PROCESS)) {
-      return { success: true, message: "GDB Server is already running" };
-    }
-
+  /** Build exact JLinkGDBServerCL argument vector without Reset/Halt/Flash side effects. */
+  buildGDBServerArgs(seggerLogPath?: string): string[] {
     const args = [
       "-device", this.config.device,
       "-if", this.config.interface,
@@ -695,135 +1027,711 @@ export class JLinkBackend extends ProbeBackend {
       "-SWOPort", String(this.config.swoTelnetPort),
       // Note: `-singlerun` is intentionally NOT set. That flag makes
       // JLinkGDBServer exit the moment the target is reset or the GDB
-      // client disconnects, which caused control-plane desync — the
-      // child GDB process would still think it was connected while the
-      // remote socket was dead, producing "monitor command not supported"
-      // and "program has no registers now" errors. We manage server
-      // lifetime explicitly via `stopGDBServer()` / `dispose()`.
-      "-vd", "-noir", "-LocalhostOnly", "1", "-NoGui", "1",
+      // client disconnects, which caused control-plane desync. We manage
+      // server lifetime explicitly via `stopGDBServer()` / `dispose()`.
+      "-vd", "-noir", "-LocalhostOnly", "1", "-nogui",
     ];
     if (this.config.serialNumber) args.push("-select", `USB=${this.config.serialNumber}`);
+    if (seggerLogPath) args.push("-log", seggerLogPath);
+    return args;
+  }
 
-    // Retry a probe that is busy. The usual cause is the previous session's
-    // server: killed a moment ago, but the USB device is not free the instant
-    // the process is signalled. One suite tearing down and the next starting
-    // 2.2 s later was enough to lose the probe for an entire suite.
-    let lastDetail = "";
-    for (let attempt = 1; attempt <= 3; attempt++) {
+  private pushGdbOutput(line: string): void {
+    const clean = line.replace(/\r$/, "");
+    if (!clean) return;
+    this.gdbOutputBuffer.push(clean);
+    while (this.gdbOutputBuffer.length > MAX_GDB_OUTPUT_LINES) {
+      this.gdbOutputBuffer.shift();
+    }
+  }
+
+  private createUniqueSeggerLogPath(logDir: string, attempt: number): string {
+    fs.mkdirSync(logDir, { recursive: true });
+    for (let i = 0; i < 16; i++) {
+      const stamp = new Date().toISOString().replace(/[-:.]/g, "");
+      const rand = crypto.randomBytes(4).toString("hex");
+      const candidate = path.join(logDir, `jlink-gdbserver-${stamp}-p${process.pid}-a${attempt}-${rand}.log`);
+      if (!fs.existsSync(candidate)) return candidate;
+    }
+    throw new Error(`Could not allocate a unique SEGGER log filename in ${logDir}`);
+  }
+
+  async startGDBServer(options?: StartGDBServerOptions): Promise<{ success: boolean; message: string }> {
+    const existing = this.processManager.get(GDB_SERVER_PROCESS);
+    if (existing && !isProcessExited(existing.process)) {
+      return { success: true, message: "GDB Server is already running" };
+    }
+    if (existing) {
+      this.processManager.kill(GDB_SERVER_PROCESS);
+    }
+
+    if (this.gdbServerStarting) {
+      return { success: false, message: "GDB Server startup is already in progress" };
+    }
+
+    // Validate all startup configuration up front before touching buffers or processes.
+    const rawMaxAttempts = options?.maxAttempts !== undefined
+      ? options.maxAttempts
+      : this.config.gdbServerMaxAttempts;
+    const maxAttemptsCheck = validateMaxGdbServerAttempts(rawMaxAttempts, 1);
+
+    const readyTimeoutCheck = validateBoundedIntOption(
+      "readyTimeoutMs",
+      options?.readyTimeoutMs ?? this.config.gdbServerReadyTimeoutMs,
+      50,
+      120000,
+      DEFAULT_READY_TIMEOUT_MS
+    );
+    const retryDelayCheck = validateBoundedIntOption(
+      "retryDelayMs",
+      options?.retryDelayMs ?? this.config.gdbServerRetryDelayMs,
+      0,
+      30000,
+      DEFAULT_RETRY_DELAY_MS
+    );
+    const errorGraceCheck = validateBoundedIntOption(
+      "errorExitGraceMs",
+      options?.errorExitGraceMs ?? this.config.gdbServerErrorExitGraceMs,
+      10,
+      5000,
+      DEFAULT_ERROR_EXIT_GRACE_MS
+    );
+    const cleanupTimeoutCheck = validateBoundedIntOption(
+      "cleanupTimeoutMs",
+      this.config.gdbServerCleanupTimeoutMs,
+      20,
+      5000,
+      DEFAULT_CLEANUP_TIMEOUT_MS
+    );
+
+    const rawSeggerLog = options?.seggerLog !== undefined ? options.seggerLog : this.config.gdbServerLogEnabled;
+    const rawLogDir = options?.logDir !== undefined ? options.logDir : this.config.gdbServerLogDir;
+
+    let configError: string | undefined;
+    if (!maxAttemptsCheck.ok) configError = maxAttemptsCheck.error;
+    else if (!readyTimeoutCheck.ok) configError = readyTimeoutCheck.error;
+    else if (!retryDelayCheck.ok) configError = retryDelayCheck.error;
+    else if (!errorGraceCheck.ok) configError = errorGraceCheck.error;
+    else if (!cleanupTimeoutCheck.ok) configError = cleanupTimeoutCheck.error;
+    else if (rawSeggerLog !== undefined && typeof rawSeggerLog !== "boolean") {
+      configError = `Invalid seggerLog=${JSON.stringify(rawSeggerLog)}; expected boolean`;
+    } else if (rawLogDir !== undefined && (typeof rawLogDir !== "string" || !rawLogDir.trim() || rawLogDir.includes("\0"))) {
+      configError = `Invalid logDir=${JSON.stringify(rawLogDir)}; expected a non-empty directory path`;
+    }
+
+    const enableSeggerLog = !configError && (rawSeggerLog === true || (rawSeggerLog === undefined && rawLogDir !== undefined));
+    let resolvedLogDir: string | undefined;
+    if (!configError && enableSeggerLog) {
+      resolvedLogDir = path.resolve((rawLogDir ?? path.join(os.tmpdir(), "jlink-mcp-gdb-logs")).trim());
       try {
-        const managed = this.processManager.spawn(GDB_SERVER_PROCESS, this.gdbServerExe, args);
-        managed.process.stdout?.on("data", (d: Buffer) => {
-          for (const line of d.toString().split("\n").filter(Boolean)) {
-            log(`[GDB Server] ${line}`);
-            this.gdbOutputBuffer.push(line);
-            if (this.gdbOutputBuffer.length > 1000) this.gdbOutputBuffer.shift();
-          }
-        });
-        managed.process.stderr?.on("data", (d: Buffer) => {
-          for (const line of d.toString().split("\n").filter(Boolean)) {
-            logError(`[GDB Server] ${line}`);
-            this.gdbOutputBuffer.push(`[ERR] ${line}`);
-          }
-        });
-
-        // Spawning is not starting. The server takes a moment to claim the
-        // probe, and if another process still holds it, it prints "Connecting
-        // to J-Link failed" and exits ~200 ms later. Returning success on the
-        // spawn alone reported a running server that was already dead, and
-        // the whole suite that followed ran with no GDB server and no RTT.
-        const ready = await this.awaitGdbServerReady(managed);
-        if (ready.ok) {
-          this.setState(ProbeState.GDB_RUNNING);
-          return { success: true, message: `GDB Server started on port ${this.config.gdbPort}, RTT telnet on port ${this.config.rttTelnetPort}` };
-        }
-
-        lastDetail = ready.detail;
-        this.processManager.kill(GDB_SERVER_PROCESS);
-        this.gdbOutputBuffer = [];
-        if (attempt < 3) {
-          log(`[J-Link] GDB Server did not come up (${ready.detail}); retrying (${attempt + 1}/3)`);
-          await new Promise((r) => setTimeout(r, 1500));
-        }
+        fs.mkdirSync(resolvedLogDir, { recursive: true });
       } catch (err) {
-        logError("Failed to start GDB Server", err);
-        return { success: false, message: `Failed to start GDB Server: ${err instanceof Error ? err.message : String(err)}` };
+        configError = `Cannot initialize SEGGER log directory "${resolvedLogDir}": ${err instanceof Error ? err.message : String(err)}`;
       }
     }
 
-    this.setState(ProbeState.PROBE_CONNECTED);
+    if (configError) {
+      const msg = `GDB Server configuration error: ${configError}`;
+      this.gdbOutputBuffer = [];
+      this.pushGdbOutput(`[DIAG] ${msg}`);
+      this.lastGdbStartDiagnostics = {
+        exe: this.gdbServerExe,
+        maxAttempts: maxAttemptsCheck.ok ? maxAttemptsCheck.value : 0,
+        seggerLogEnabled: Boolean(enableSeggerLog),
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        outcome: "invalid_config",
+        failureKind: "invalid_config",
+        failureReason: configError,
+        seggerLogPaths: [],
+        attempts: [],
+      };
+      return { success: false, message: msg };
+    }
 
-    // Report what the server said; only name contention when the evidence
-    // supports it.
-    //
-    // This used to assert "check for another JLinkGDBServer or JLinkExe
-    // holding the probe" on every failure. Measured against a target whose
-    // debug port was unpowered, the server's own words were
-    // "ERROR: Could not connect to target" — and the same output showed
-    // "J-Link is connected" and "Listening on TCP/IP port 2331", i.e. proof
-    // the probe was *not* contended. Someone acting on that message killed
-    // processes for nothing.
-    //
-    // A guess printed with this much confidence is worse than no guess, and
-    // it is exactly what this server keeps being wrong about elsewhere.
-    const contended = /in use|already|another|cannot open|failed to open/i.test(lastDetail);
-    const targetSide = /could not connect to target|no target|target voltage/i.test(lastDetail);
+    const maxAttempts = (maxAttemptsCheck as { ok: true; value: number }).value;
+    const readyTimeoutMs = (readyTimeoutCheck as { ok: true; value: number }).value;
+    const retryDelayMs = (retryDelayCheck as { ok: true; value: number }).value;
+    const errorExitGraceMs = (errorGraceCheck as { ok: true; value: number }).value;
+    const cleanupTimeoutMs = (cleanupTimeoutCheck as { ok: true; value: number }).value;
+
+    this.gdbServerStarting = true;
+    // Reset active log buffer at the START of a new launch (never on failure/timeout)
+    // so previous runs cannot pollute readiness matching while failure logs remain readable.
+    this.gdbOutputBuffer = [];
+
+    const diagnostics: GDBServerLaunchDiagnostics = {
+      exe: this.gdbServerExe,
+      maxAttempts,
+      seggerLogEnabled: enableSeggerLog,
+      startedAt: new Date().toISOString(),
+      outcome: "running",
+      seggerLogPaths: [],
+      attempts: [],
+    };
+    this.lastGdbStartDiagnostics = diagnostics;
+
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        let seggerLogPath: string | undefined;
+        if (enableSeggerLog && resolvedLogDir) {
+          seggerLogPath = this.createUniqueSeggerLogPath(resolvedLogDir, attempt);
+          diagnostics.seggerLogPaths.push(seggerLogPath);
+        }
+
+        const args = this.buildGDBServerArgs(seggerLogPath);
+        const startedMs = Date.now();
+        const startedAt = new Date(startedMs).toISOString();
+        this.pushGdbOutput(`[DIAG] Attempt ${attempt}/${maxAttempts} cmd: ${this.gdbServerExe} ${args.join(" ")}`);
+
+        let managed: ManagedProcess;
+        try {
+          managed = this.processManager.spawn(GDB_SERVER_PROCESS, this.gdbServerExe, args);
+        } catch (err) {
+          const reason = `Failed to spawn GDB Server: ${err instanceof Error ? err.message : String(err)}`;
+          logError("Failed to start GDB Server", err);
+          this.pushGdbOutput(`[DIAG] Attempt ${attempt}/${maxAttempts} spawn_error: ${reason}`);
+          const attemptDiag: GDBServerAttemptDiagnostics = {
+            attempt,
+            args,
+            seggerLogPath,
+            startedAt,
+            elapsedMs: Date.now() - startedMs,
+            status: "spawn_error",
+            failureReason: reason,
+            exitCode: null,
+            exitSignal: null,
+            stdout: "",
+            stderr: "",
+            milestones: { listeningOnPort: false, connectingToTarget: false, waitingForGdb: false },
+            cleanup: { attempted: false, exited: true, forcedKill: false },
+          };
+          diagnostics.attempts.push(attemptDiag);
+          diagnostics.outcome = "failed";
+          diagnostics.failureKind = "spawn_error";
+          diagnostics.failureReason = reason;
+          diagnostics.finishedAt = new Date().toISOString();
+          this.setState(ProbeState.PROBE_CONNECTED);
+          return { success: false, message: this.formatGdbStartupFailure(diagnostics) };
+        }
+
+        const tracker = this.attachGdbAttemptTracker(managed);
+        const ready = await this.awaitGdbServerReady(managed, tracker, {
+          readyTimeoutMs,
+          errorExitGraceMs,
+        });
+
+        if (ready.status === "ready") {
+          tracker.freeze();
+          const elapsedMs = Date.now() - startedMs;
+          const attemptDiag: GDBServerAttemptDiagnostics = {
+            attempt,
+            pid: managed.process.pid,
+            args,
+            seggerLogPath,
+            startedAt,
+            elapsedMs,
+            status: "ready",
+            exitCode: null,
+            exitSignal: null,
+            stdout: tracker.stdoutRaw,
+            stderr: tracker.stderrRaw,
+            milestones: tracker.milestones(),
+            cleanup: { attempted: false, exited: false, forcedKill: false },
+          };
+          diagnostics.attempts.push(attemptDiag);
+          diagnostics.outcome = "ready";
+          diagnostics.finishedAt = new Date().toISOString();
+          this.setState(ProbeState.GDB_RUNNING);
+          return {
+            success: true,
+            message:
+              `GDB Server started on port ${this.config.gdbPort}, RTT telnet on port ${this.config.rttTelnetPort}` +
+              ` (pid=${managed.process.pid ?? "unknown"}, attempt=${attempt}/${maxAttempts}` +
+              (seggerLogPath ? `, log=${seggerLogPath}` : "") +
+              `)`,
+          };
+        }
+
+        const cleanup = await this.cleanupFailedGdbAttempt(managed, tracker, cleanupTimeoutMs);
+        tracker.flush();
+        tracker.freeze(true);
+        const elapsedMs = Date.now() - startedMs;
+
+        const exitCode = cleanup.exitCode ?? tracker.exitCode;
+        const exitSignal = cleanup.signal !== null ? String(cleanup.signal) : tracker.exitSignal;
+        const finalStatus: GDBServerStartupFailureKind = !cleanup.exited ? "cleanup_failed" : ready.status;
+        const finalReason = !cleanup.exited
+          ? `${ready.detail}; cleanup failed: ${cleanup.error ?? "child process did not confirm exit"}`
+          : ready.detail;
+
+        const attemptDiag: GDBServerAttemptDiagnostics = {
+          attempt,
+          pid: managed.process.pid,
+          args,
+          seggerLogPath,
+          startedAt,
+          elapsedMs,
+          status: finalStatus,
+          failureReason: finalReason,
+          exitCode,
+          exitSignal,
+          stdout: tracker.stdoutRaw,
+          stderr: tracker.stderrRaw,
+          milestones: tracker.milestones(),
+          cleanup: {
+            attempted: cleanup.attempted,
+            exited: cleanup.exited,
+            forcedKill: cleanup.forcedKill,
+            ...(cleanup.error ? { error: cleanup.error } : {}),
+          },
+        };
+        diagnostics.attempts.push(attemptDiag);
+        this.pushGdbOutput(
+          `[DIAG] Attempt ${attempt}/${maxAttempts} failed (${finalStatus}): ` +
+          `pid=${managed.process.pid ?? "unknown"} elapsed=${elapsedMs}ms exitCode=${exitCode} ` +
+          `signal=${exitSignal ?? "none"} cleanupExited=${cleanup.exited} reason=${finalReason}`
+        );
+
+        diagnostics.failureKind = finalStatus;
+        diagnostics.failureReason = finalReason;
+
+        // Hard safety rule: never start a second target connection after cleanup failure,
+        // nor blindly retry non-transient configuration/target/port errors.
+        if (!cleanup.exited) {
+          logError(`[J-Link] Aborting further GDB server attempts after cleanup failure (pid=${managed.process.pid})`);
+          break;
+        }
+        if (!ready.retryable || attempt >= maxAttempts) {
+          break;
+        }
+
+        log(`[J-Link] GDB Server did not come up (${finalReason}); retrying (${attempt + 1}/${maxAttempts})`);
+        if (retryDelayMs > 0) {
+          await sleep(retryDelayMs);
+        }
+      }
+
+      diagnostics.outcome = "failed";
+      diagnostics.finishedAt = new Date().toISOString();
+      this.setState(ProbeState.PROBE_CONNECTED);
+      return { success: false, message: this.formatGdbStartupFailure(diagnostics) };
+    } finally {
+      this.gdbServerStarting = false;
+    }
+  }
+
+  private attachGdbAttemptTracker(managed: ManagedProcess) {
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    let stdoutPartial = "";
+    let stderrPartial = "";
+    let stdoutRaw = "";
+    let stderrRaw = "";
+    let captureFrozen = false;
+    let flushed = false;
+    let exited = isProcessExited(managed.process);
+    let exitCode: number | null = managed.process.exitCode ?? null;
+    let exitSignal: string | null = managed.process.signalCode ?? null;
+    let spawnError: Error | null = null;
+    const listeners = new Set<() => void>();
+
+    const notify = () => {
+      for (const cb of Array.from(listeners)) cb();
+    };
+
+    const emitStreamLine = (stream: "stdout" | "stderr", line: string) => {
+      if (!line) return;
+      if (stream === "stdout") {
+        log(`[GDB Server] ${line}`);
+        this.pushGdbOutput(line);
+      } else {
+        logError(`[GDB Server] ${line}`);
+        this.pushGdbOutput(`[ERR] ${line}`);
+      }
+    };
+
+    const ingestChunk = (stream: "stdout" | "stderr", chunk: Buffer | string) => {
+      const decoder = stream === "stdout" ? stdoutDecoder : stderrDecoder;
+      const decoded = Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
+      const normalized = decoded.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      if (!normalized) return;
+
+      if (!captureFrozen) {
+        if (stream === "stdout") stdoutRaw = appendBoundedText(stdoutRaw, normalized);
+        else stderrRaw = appendBoundedText(stderrRaw, normalized);
+      }
+
+      const nextPartial = (stream === "stdout" ? stdoutPartial : stderrPartial) + normalized;
+      const parts = nextPartial.split("\n");
+      const trailing = parts.pop() ?? "";
+      if (stream === "stdout") stdoutPartial = trailing;
+      else stderrPartial = trailing;
+
+      for (const line of parts) emitStreamLine(stream, line);
+      if (!captureFrozen) notify();
+    };
+
+    const flushStream = (stream: "stdout" | "stderr") => {
+      const decoder = stream === "stdout" ? stdoutDecoder : stderrDecoder;
+      const rest = decoder.end().replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      if (rest && !captureFrozen) {
+        if (stream === "stdout") stdoutRaw = appendBoundedText(stdoutRaw, rest);
+        else stderrRaw = appendBoundedText(stderrRaw, rest);
+      }
+      const pending = ((stream === "stdout" ? stdoutPartial : stderrPartial) + rest).replace(/\r$/, "");
+      if (stream === "stdout") stdoutPartial = "";
+      else stderrPartial = "";
+      emitStreamLine(stream, pending);
+    };
+
+    const onStdout = (d: Buffer | string) => ingestChunk("stdout", d);
+    const onStderr = (d: Buffer | string) => ingestChunk("stderr", d);
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal ? String(signal) : null;
+      notify();
+    };
+    const onError = (err: Error) => {
+      spawnError = err;
+      exited = true;
+      notify();
+    };
+
+    managed.process.stdout?.on("data", onStdout);
+    managed.process.stderr?.on("data", onStderr);
+    managed.process.once("exit", onExit);
+    managed.process.once("error", onError);
+
     return {
-      success: false,
-      message:
-        `GDB Server failed to start after 3 attempts. It said: ${lastDetail}\n` +
-        (targetSide
-          ? "That is a target-side failure: the probe is fine and the chip is not answering. " +
-            "Check target power and the debug connection."
-          : contended
-            ? "A J-Link serves one client at a time; another JLinkGDBServer or JLinkExe may hold it."
-            : "Cause unclear from that message — check the GDB server output via gdb_server_status."),
+      get stdoutRaw() { return stdoutRaw; },
+      get stderrRaw() { return stderrRaw; },
+      get exited() { return exited; },
+      get exitCode() { return exitCode; },
+      get exitSignal() { return exitSignal; },
+      get spawnError() { return spawnError; },
+      milestones: () => {
+        const combined = stdoutRaw + "\n" + stderrRaw;
+        return {
+          listeningOnPort: /listening on tcp\/ip port/i.test(combined),
+          connectingToTarget: /connecting to target/i.test(combined),
+          waitingForGdb: /waiting for gdb connection/i.test(combined),
+        };
+      },
+      onUpdate: (cb: () => void) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      flush: () => {
+        if (flushed) return;
+        flushed = true;
+        flushStream("stdout");
+        flushStream("stderr");
+      },
+      freeze: (detachStreams = false) => {
+        captureFrozen = true;
+        listeners.clear();
+        managed.process.removeListener("exit", onExit);
+        managed.process.removeListener("error", onError);
+        if (detachStreams) {
+          managed.process.stdout?.removeListener("data", onStdout);
+          managed.process.stderr?.removeListener("data", onStderr);
+        }
+      },
     };
   }
 
-  /**
-   * Wait for the GDB server to claim the probe, or to fail trying.
-   *
-   * Readiness is the server's own "Waiting for GDB connection" banner. The
-   * failure to watch for is the probe being held by someone else — most often
-   * the previous session's server, which had been killed moments earlier but
-   * had not yet released the USB device.
-   */
   private awaitGdbServerReady(
-    managed: { process: { once(e: string, cb: (...a: any[]) => void): void } },
-    timeoutMs = 15000
-  ): Promise<{ ok: boolean; detail: string }> {
+    managed: ManagedProcess,
+    tracker: ReturnType<JLinkBackend["attachGdbAttemptTracker"]>,
+    opts: { readyTimeoutMs: number; errorExitGraceMs: number }
+  ): Promise<{
+    status: "ready" | Exclude<GDBServerStartupFailureKind, "invalid_config" | "cleanup_failed">;
+    retryable: boolean;
+    detail: string;
+  }> {
     return new Promise((resolve) => {
       let done = false;
-      const finish = (ok: boolean, detail: string) => {
+      let fatalGraceTimer: ReturnType<typeof setTimeout> | undefined;
+      let exitFlushTimer: ReturnType<typeof setTimeout> | undefined;
+      let pendingFatal: ClassificationResult | undefined;
+
+      const finish = (
+        status: "ready" | Exclude<GDBServerStartupFailureKind, "invalid_config" | "cleanup_failed">,
+        retryable: boolean,
+        detail: string
+      ) => {
         if (done) return;
         done = true;
         clearInterval(poll);
-        clearTimeout(timer);
-        resolve({ ok, detail });
+        clearTimeout(timeoutTimer);
+        if (fatalGraceTimer) clearTimeout(fatalGraceTimer);
+        if (exitFlushTimer) clearTimeout(exitFlushTimer);
+        unsub();
+        resolve({ status, retryable, detail });
       };
 
-      // The output already streams into gdbOutputBuffer, so watch that rather
-      // than adding a second listener that could race with the first.
-      const poll = setInterval(() => {
-        const text = this.gdbOutputBuffer.join("\n");
-        if (/waiting for gdb connection/i.test(text)) return finish(true, "ready");
-        const failure = text.match(/(connecting to j-link failed[^\n]*|could not connect to j-link[^\n]*)/i);
-        if (failure) return finish(false, failure[1].trim());
-      }, 50);
+      const finalizeExit = () => {
+        tracker.flush();
+        if (tracker.spawnError) {
+          return finish("spawn_error", false, `Failed to spawn GDB Server: ${tracker.spawnError.message}`);
+        }
+        const classified = pendingFatal ?? classifyGdbServerOutput(tracker.stdoutRaw, tracker.stderrRaw);
+        const codeText = `exit code ${tracker.exitCode ?? "null"}` +
+          (tracker.exitSignal ? `, signal ${tracker.exitSignal}` : "");
+        if (classified && classified.kind !== "ready") {
+          const suffix = classified.kind === "probe_busy"
+            ? " Another process is probably holding the probe."
+            : "";
+          return finish(classified.kind, classified.retryable, `${classified.detail} (${codeText}).${suffix}`);
+        }
+        return finish("exited_early", true, `server exited with ${codeText} before accepting GDB connections`);
+      };
 
-      managed.process.once("exit", (code: number | null) => {
-        const text = this.gdbOutputBuffer.join("\n");
-        const reason = text.match(/(connecting to j-link failed[^\n]*)/i)?.[1];
-        finish(false, reason
-          ? `${reason.trim()} (exit code ${code}). Another process is probably holding the probe.`
-          : `server exited with code ${code} before accepting connections`);
+      const evaluate = () => {
+        if (done) return;
+
+        if (tracker.spawnError) {
+          return finish("spawn_error", false, `Failed to spawn GDB Server: ${tracker.spawnError.message}`);
+        }
+
+        const classified = classifyGdbServerOutput(tracker.stdoutRaw, tracker.stderrRaw);
+        if (classified?.kind === "ready" && !tracker.exited) {
+          return finish("ready", false, "ready");
+        }
+
+        if (classified && classified.kind !== "ready") {
+          pendingFatal = classified;
+          if (tracker.exited) {
+            return finalizeExit();
+          }
+          // Give JLinkGDBServerCL a brief window to finish writing stderr and exit cleanly.
+          if (!fatalGraceTimer) {
+            fatalGraceTimer = setTimeout(() => {
+              tracker.flush();
+              const suffix = classified.kind === "probe_busy"
+                ? " Another process is probably holding the probe."
+                : "";
+              finish(classified.kind, classified.retryable, `${classified.detail}${suffix}`);
+            }, opts.errorExitGraceMs);
+            if (typeof fatalGraceTimer.unref === "function") fatalGraceTimer.unref();
+          }
+          return;
+        }
+
+        if (tracker.exited) {
+          if (fatalGraceTimer) {
+            clearTimeout(fatalGraceTimer);
+            fatalGraceTimer = undefined;
+          }
+          const isRealStream = typeof (managed.process.stdout as any)?.read === "function";
+          if (!isRealStream) {
+            return finalizeExit();
+          }
+          if (!exitFlushTimer) {
+            exitFlushTimer = setTimeout(() => finalizeExit(), 25);
+            if (typeof exitFlushTimer.unref === "function") exitFlushTimer.unref();
+          }
+        }
+      };
+
+      const unsub = tracker.onUpdate(evaluate);
+      const poll = setInterval(evaluate, 50);
+      if (typeof poll.unref === "function") poll.unref();
+
+      const timeoutTimer = setTimeout(() => {
+        tracker.flush();
+        if (tracker.spawnError) {
+          return finish("spawn_error", false, `Failed to spawn GDB Server: ${tracker.spawnError.message}`);
+        }
+        const classified = pendingFatal ?? classifyGdbServerOutput(tracker.stdoutRaw, tracker.stderrRaw);
+        if (classified && classified.kind !== "ready") {
+          return finish(classified.kind, classified.retryable, classified.detail);
+        }
+        const m = tracker.milestones();
+        const milestoneNote = m.connectingToTarget
+          ? "stalled during 'Connecting to target...'"
+          : m.listeningOnPort
+            ? "TCP port listener opened without reaching target connection/readiness"
+            : "no readiness banner or target connection confirmation received";
+        return finish(
+          "timeout",
+          false,
+          `startup timed out after ${opts.readyTimeoutMs} ms (${milestoneNote})`
+        );
+      }, opts.readyTimeoutMs);
+      if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+
+      // Catch synchronous/early events emitted immediately after spawn
+      evaluate();
+    });
+  }
+
+  private async cleanupFailedGdbAttempt(
+    managed: ManagedProcess,
+    tracker: ReturnType<JLinkBackend["attachGdbAttemptTracker"]>,
+    cleanupTimeoutMs: number
+  ): Promise<ProcessTerminationResult> {
+    if (tracker.exited || isProcessExited(managed.process)) {
+      if (this.processManager.get(GDB_SERVER_PROCESS) === managed) {
+        this.processManager.kill(GDB_SERVER_PROCESS);
+      }
+      return {
+        pid: managed.process.pid,
+        attempted: false,
+        exited: true,
+        forcedKill: false,
+        exitCode: tracker.exitCode ?? managed.process.exitCode ?? null,
+        signal: tracker.exitSignal ?? managed.process.signalCode ?? null,
+      };
+    }
+
+    const pmAny = this.processManager as unknown as {
+      killManagedAndWait?: (
+        m: ManagedProcess,
+        opts?: { termTimeoutMs?: number; killTimeoutMs?: number }
+      ) => Promise<ProcessTerminationResult>;
+    };
+    if (typeof pmAny.killManagedAndWait === "function") {
+      return pmAny.killManagedAndWait(managed, {
+        termTimeoutMs: cleanupTimeoutMs,
+        killTimeoutMs: cleanupTimeoutMs,
+      });
+    }
+
+    // Fallback for minimal mock ProcessManagers in unit tests that only provide { spawn, get, kill, killAll }.
+    const proc: any = managed.process;
+    const waitProcExit = (ms: number) =>
+      new Promise<boolean>((resolve) => {
+        if (tracker.exited || isProcessExited(proc)) return resolve(true);
+        let settled = false;
+        const done = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          proc.removeListener?.("exit", onExit);
+          resolve(ok);
+        };
+        const onExit = () => done(true);
+        proc.once?.("exit", onExit);
+        const timer = setTimeout(() => done(tracker.exited || isProcessExited(proc)), ms);
+        if (typeof timer.unref === "function") timer.unref();
       });
 
-      const timer = setTimeout(
-        () => finish(false, `no readiness banner within ${timeoutMs} ms`),
-        timeoutMs
+    if (typeof proc.kill !== "function") {
+      if (this.processManager.get(GDB_SERVER_PROCESS) === managed) {
+        this.processManager.kill(GDB_SERVER_PROCESS);
+      }
+      return {
+        pid: proc.pid,
+        attempted: true,
+        exited: false,
+        forcedKill: false,
+        exitCode: null,
+        signal: null,
+        error: "managed process does not expose kill() for exit confirmation",
+      };
+    }
+
+    let forcedKill = false;
+    let errMsg: string | undefined;
+    try { proc.kill("SIGTERM"); } catch (e) { errMsg = e instanceof Error ? e.message : String(e); }
+    let exited = await waitProcExit(cleanupTimeoutMs);
+    if (!exited) {
+      forcedKill = true;
+      try { proc.kill("SIGKILL"); } catch (e) { errMsg = e instanceof Error ? e.message : String(e); }
+      exited = await waitProcExit(cleanupTimeoutMs);
+    }
+
+    if (exited && this.processManager.get(GDB_SERVER_PROCESS) === managed) {
+      this.processManager.kill(GDB_SERVER_PROCESS);
+    }
+
+    return {
+      pid: proc.pid,
+      attempted: true,
+      exited,
+      forcedKill,
+      exitCode: tracker.exitCode ?? proc.exitCode ?? null,
+      signal: tracker.exitSignal ?? proc.signalCode ?? null,
+      ...(exited ? {} : { error: errMsg ?? `process pid=${proc.pid} did not confirm exit after SIGTERM/SIGKILL` }),
+    };
+  }
+
+  private formatGdbStartupFailure(diagnostics: GDBServerLaunchDiagnostics): string {
+    const last = diagnostics.attempts[diagnostics.attempts.length - 1];
+    const kind = diagnostics.failureKind ?? "exited_early";
+    const reason = diagnostics.failureReason ?? "unknown failure";
+
+    let guidance: string;
+    switch (kind) {
+      case "arg_error":
+        guidance = "Command-line parameter error rejected by JLinkGDBServerCL; verify launch arguments and target device name.";
+        break;
+      case "port_in_use":
+        guidance = `TCP port conflict (${this.config.gdbPort}/${this.config.rttTelnetPort}/${this.config.swoTelnetPort}); stop the existing listener or configure unused ports.`;
+        break;
+      case "target_error":
+        guidance = "Target-side failure: probe started, but MCU did not answer over SWD/JTAG. Check target power, SWD wiring, and reset state.";
+        break;
+      case "probe_busy":
+        guidance = "A J-Link serves one client at a time; another JLinkGDBServer or JLinkExe process is likely holding the probe.";
+        break;
+      case "probe_not_found":
+        guidance = "J-Link probe was not found or DLL failed to open; check USB cable and probe serial number.";
+        break;
+      case "spawn_error":
+        guidance = "Failed to launch JLinkGDBServerCL executable; check JLINK_INSTALL_DIR and permissions.";
+        break;
+      case "cleanup_failed":
+        guidance = "Managed GDB server process did not confirm exit during cleanup; aborted without starting another connection.";
+        break;
+      case "timeout":
+        guidance = last?.milestones.listeningOnPort
+          ? `TCP port ${this.config.gdbPort} opened, but MCU SWD connect / 'Waiting for GDB connection' banner did not complete. A listening port alone does not confirm target MCU connection.`
+          : "GDB Server timed out without emitting readiness or fatal error lines.";
+        break;
+      default:
+        guidance = "GDB Server exited before printing 'Waiting for GDB connection'. Check preserved stdout/stderr lines.";
+        break;
+    }
+
+    const lines = [
+      `GDB Server failed to start (${diagnostics.attempts.length}/${diagnostics.maxAttempts} attempt(s)): [${kind}] ${reason}`,
+      guidance,
+    ];
+    if (last?.milestones.listeningOnPort && kind === "target_error") {
+      lines.push(`Note: TCP port ${this.config.gdbPort} opened before target connection failed; listening on TCP port does not prove MCU attachment.`);
+    }
+    if (last) {
+      lines.push(
+        `Command: ${diagnostics.exe} ${last.args.join(" ")}`,
+        `Last attempt: attempt=${last.attempt}, pid=${last.pid ?? "unknown"}, elapsedMs=${last.elapsedMs}, ` +
+          `exitCode=${last.exitCode ?? "null"}, signal=${last.exitSignal ?? "none"}, cleanupExited=${last.cleanup.exited}`
       );
-    });
+      if (last.seggerLogPath) lines.push(`SEGGER log: ${last.seggerLogPath}`);
+      const tail = this.gdbOutputBuffer.slice(-15);
+      if (tail.length > 0) {
+        lines.push("Recent output:", ...tail.map((l) => `  ${l}`));
+      }
+    }
+    return lines.join("\n");
+  }
+
+  getLastGDBServerDiagnostics(): GDBServerLaunchDiagnostics | null {
+    return this.lastGdbStartDiagnostics
+      ? {
+          ...this.lastGdbStartDiagnostics,
+          seggerLogPaths: [...this.lastGdbStartDiagnostics.seggerLogPaths],
+          attempts: this.lastGdbStartDiagnostics.attempts.map((a) => ({
+            ...a,
+            args: [...a.args],
+            milestones: { ...a.milestones },
+            cleanup: { ...a.cleanup },
+          })),
+        }
+      : null;
   }
 
   stopGDBServer(): { success: boolean; message: string } {
@@ -832,6 +1740,65 @@ export class JLinkBackend extends ProbeBackend {
     this.rttConnected = false;
     if (killed) this.setState(ProbeState.PROBE_CONNECTED);
     return { success: true, message: killed ? "GDB Server stopped" : "GDB Server was not running" };
+  }
+
+  async stopGDBServerAndWait(timeoutMs?: number): Promise<GDBServerStopResult> {
+    const waitMs = timeoutMs ?? this.config.gdbServerCleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS;
+    const pmAny = this.processManager as unknown as {
+      killAndWait?: (
+        name: string,
+        opts?: { termTimeoutMs?: number; killTimeoutMs?: number }
+      ) => Promise<ProcessTerminationResult>;
+    };
+
+    const managed = this.processManager.get(GDB_SERVER_PROCESS);
+    let term: ProcessTerminationResult;
+    if (typeof pmAny.killAndWait === "function") {
+      term = await pmAny.killAndWait(GDB_SERVER_PROCESS, {
+        termTimeoutMs: waitMs,
+        killTimeoutMs: waitMs,
+      });
+    } else if (!managed) {
+      term = { attempted: false, exited: true, forcedKill: false, exitCode: null, signal: null };
+    } else {
+      const killed = this.processManager.kill(GDB_SERVER_PROCESS);
+      term = {
+        pid: managed.process?.pid,
+        attempted: killed,
+        exited: killed,
+        forcedKill: false,
+        exitCode: null,
+        signal: null,
+      };
+    }
+
+    this.gdbOutputBuffer = [];
+    this.rttConnected = false;
+    if (!term.attempted) {
+      return {
+        success: true,
+        attempted: false,
+        exited: true,
+        forcedKill: false,
+        message: "GDB Server was not running",
+      };
+    }
+
+    if (term.exited) {
+      this.setState(ProbeState.PROBE_CONNECTED);
+    }
+
+    return {
+      success: term.exited,
+      attempted: true,
+      exited: term.exited,
+      forcedKill: term.forcedKill,
+      message: term.exited
+        ? term.forcedKill
+          ? "GDB Server stopped (forced SIGKILL)"
+          : "GDB Server stopped"
+        : `GDB Server did not confirm exit (${term.error ?? "termination timeout"})`,
+    };
   }
 
   isGDBServerRunning(): boolean { return !!this.processManager.get(GDB_SERVER_PROCESS); }
@@ -863,6 +1830,22 @@ export class JLinkBackend extends ProbeBackend {
     const cleaned = serialNumber?.trim();
     this.config.serialNumber = cleaned ? cleaned : undefined;
     log(`[J-Link] Probe serial number set to ${this.config.serialNumber ?? "(cleared)"}`);
+  }
+
+  override getConnectionConfig(): {
+    device: string;
+    interface?: string;
+    speedKHz?: number;
+    serialNumber?: string;
+    gdbPort: number;
+  } {
+    return {
+      device: this.config.device,
+      interface: this.config.interface,
+      speedKHz: this.config.speed,
+      serialNumber: this.config.serialNumber,
+      gdbPort: this.config.gdbPort,
+    };
   }
 
   /**

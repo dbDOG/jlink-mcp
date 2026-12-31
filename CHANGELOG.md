@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.8.0-fwdbg.2 (2026-12-31)
+
+Official source-only MIT fork release derived from upstream `Klievan/jlink-mcp` `v0.8.0` (`ad0c023946ee5400bf5a87f739bef0595cccef97`). See [FORK_CHANGES.md](FORK_CHANGES.md) for full details. (Supersedes the internal RC release identifier `0.8.0-fwdbg.2-rc.1`.)
+
+### Added
+
+- **`gdb_short_halt_experiment` (49th MCP tool)** for pre-warmed, soft-budgeted halt/capture/cleanup experiments with SEGGER `-log` timing.
+- **Single-shot GDB server startup & SEGGER `-log` diagnostics** on `gdb_server_start` (default `maxAttempts=1`) and `lastStartDiagnostics` in `gdb_server_status`.
+- **Explicit `exitPolicy`** (`leave-halted` | `leave-running` | `reset`) and `DisconnectHandoff` on `gdb_disconnect` / `gdb_server_stop`.
+
+### Fixed & Hardened
+
+- **Safe Cortex-M `DEMCR` RMW disarm** preserving `DEMCR.TRCENA` (bit 24), `MON_*`, and `DWT->CYCCNT` instead of writing `DEMCR = 0`.
+- **Windows & cross-platform MI async interrupt** (`set mi-async on` + `<token>-exec-interrupt` on the same GDB PID/TCP; forbids `proc.kill("SIGINT")` on Windows).
+- **Eliminated silent GDB respawn, `JLinkExe` fallback, and false `"CPU halted"` reporting**; replaced polling `wait()` with event-driven liveness monitoring.
+
+### Documentation
+
+- Rewrote `README.md`, added Chinese `README.zh-CN.md`, updated `FORK_CHANGES.md`, and switched `mcp-config.json` to local source-built `out/mcp/standalone.js` (removing `npx -y jlink-mcp` default).
+
 ## 0.8.0
 
 The first release built mostly by other people. Thanks to Dirk Van Haerenborgh

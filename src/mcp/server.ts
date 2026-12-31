@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { ProbeBackend, parseLittleEndian32 } from "../probe/backend";
+import { ProbeBackend, StartGDBServerOptions, DisarmDebugResult, DemcrDisarmState, parseLittleEndian32 } from "../probe/backend";
 import { packageVersion } from "../utils/version";
 import { createProbeBackend, ProbeFactoryConfig } from "../probe/factory";
 import { GDBClient } from "../gdb/gdb-client";
@@ -10,6 +10,125 @@ import { TelnetProxy } from "../telnet/telnet-proxy";
 import { SvdRegistry, decodeValue, formatDecoded } from "../svd";
 import { ProcessManager } from "../utils/process-manager";
 import { log } from "../utils/logger";
+import { analyzeSeggerHaltLogFile, SeggerHaltTimingResult } from "../probe/segger-log";
+
+export interface ShortHaltExperimentOutcome {
+  tool: "gdb_short_halt_experiment";
+  experimentSucceeded: boolean;
+  budgetSatisfied: boolean;
+  timingGuarantee: "best-effort-soft-budget";
+  haltBudgetMs: number;
+  haltDurationMs: number | null;
+  haltToGoCompleteMs: number | null;
+  softElapsedSinceServerStartMs: number | null;
+  inspectProfile: "none" | "minimal-core";
+  skippedOptionalChecks: string[];
+  optionalReadSummary?: {
+    regs?: string;
+    faultRegs?: string;
+  };
+  config: {
+    probeType: string;
+    device: string;
+    interface?: string;
+    speedKHz?: number;
+    serialNumber?: string;
+    gdbPort: number;
+  };
+  finalMcuState: "unknown";
+  finalMcuStateConfirmed: false;
+  intendedMcuState: "running" | "halted" | "unknown";
+  preWarmSucceeded: boolean;
+  serverStarted: boolean;
+  attached: boolean;
+  haltedVerified: boolean;
+  breakpointsCleared: boolean;
+  debugHardwareDisarmed: boolean;
+  disarmReadOnlyWarnings: string[];
+  demcrState?: DemcrDisarmState;
+  goIssued: boolean;
+  goAcknowledged: boolean;
+  gdbDetached: boolean;
+  gdbProcessExited: boolean;
+  serverStopped: boolean;
+  probeReleased: boolean;
+  seggerLog: SeggerHaltTimingResult | null;
+  phaseTimingsMs: {
+    preflightMs: number;
+    preWarmMs?: number;
+    serverStartMs?: number;
+    attachMs?: number;
+    verifyHaltedMs?: number;
+    optionalInspectMs?: number;
+    clearBreakpointsMs?: number;
+    disarmMs?: number;
+    goMs?: number;
+    detachMs?: number;
+    serverStopMs?: number;
+    seggerAnalyzeMs?: number;
+    totalExperimentMs: number;
+  };
+  warnings: string[];
+  errors: string[];
+  steps: string[];
+}
+
+export type ExitPolicy = "leave-halted" | "leave-running" | "reset";
+
+export interface TeardownArgs {
+  exitPolicy?: ExitPolicy;
+  authorizeReset?: boolean;
+  resetHalt?: boolean;
+}
+
+export interface ExitOutcome {
+  scope: "gdb_disconnect" | "gdb_server_stop";
+  exitPolicy: ExitPolicy;
+  exitRequestSucceeded: boolean;
+  preDetachMcuState: "halted" | "running_requested" | "unknown";
+  intendedMcuState: "halted" | "running" | "unknown";
+  finalMcuState: "unknown";
+  finalMcuStateConfirmed: false;
+  breakpointsCleared: boolean;
+  debugHardwareDisarmed: boolean;
+  demcrState?: DemcrDisarmState;
+  gdbDetached: boolean;
+  gdbProcessExited: boolean;
+  serverStopped?: boolean;
+  probeReleased?: boolean;
+  rttDisconnected: boolean;
+  rttWasActive: boolean;
+  warnings: string[];
+  errors: string[];
+  steps: string[];
+}
+
+interface DisconnectHandoff {
+  policy: ExitPolicy;
+  clean: boolean;
+  preDetachMcuState: "halted" | "running_requested" | "unknown";
+  intendedMcuState: "halted" | "running" | "unknown";
+  breakpointsCleared: boolean;
+  debugHardwareDisarmed: boolean;
+  demcrState?: DemcrDisarmState;
+  gdbDetached: boolean;
+  rttWasActive: boolean;
+  warnings: string[];
+}
+
+const EXIT_POLICY_ARGS_SCHEMA = {
+  exitPolicy: z.enum(["leave-halted", "leave-running", "reset"]).optional().describe(
+    "Explicit exit policy: 'leave-halted' (default safe choice), 'leave-running' " +
+    "(stop RTT -> verify halt -> clear breakpoints -> disarm debug hardware -> monitor go -> detach -> quit), " +
+    "or 'reset' (forbidden by default; requires explicit authorizeReset: true)."
+  ),
+  authorizeReset: z.boolean().optional().describe(
+    "Explicit authorization required when exitPolicy='reset'. Defaults to false."
+  ),
+  resetHalt: z.boolean().optional().describe(
+    "Requested post-reset target run state when exitPolicy='reset' is implemented and authorized."
+  ),
+};
 
 export class JLinkMcpServer {
   private server: McpServer;
@@ -19,6 +138,8 @@ export class JLinkMcpServer {
   private rttClient: RTTClient;
   private telnetProxy: TelnetProxy;
   private svd: SvdRegistry;
+  private teardownLock: Promise<void> = Promise.resolve();
+  private lastDisconnectHandoff: DisconnectHandoff | null = null;
 
   constructor(probeConfig?: ProbeFactoryConfig, rttPort?: number, telnetConfig?: { listenPort?: number; sourceHost?: string; sourcePort?: number }, gdbPath?: string, svdPath?: string) {
     this.processManager = new ProcessManager();
@@ -583,7 +704,13 @@ export class JLinkMcpServer {
         const g = this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.halt();
-        return { content: [{ type: "text", text: r.success ? "CPU halted" : `Failed: ${r.output}` }] };
+        if (!r.success) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Failed: ${r.error || r.output || "halt failed (target state: unknown)"}` }],
+          };
+        }
+        return { content: [{ type: "text", text: "CPU halted" }] };
       }
     );
 
@@ -592,7 +719,13 @@ export class JLinkMcpServer {
         const g = this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
         const r = await probe.resume();
-        return { content: [{ type: "text", text: r.success ? "CPU resumed" : `Failed: ${r.output}` }] };
+        if (!r.success) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Failed: ${r.error || r.output || "resume failed (target state: unknown)"}` }],
+          };
+        }
+        return { content: [{ type: "text", text: "CPU resumed" }] };
       }
     );
 
@@ -900,20 +1033,28 @@ export class JLinkMcpServer {
       async () => {
         const g = this.requireDevice(); if (g) return g;
         await this.ensureGdbSession();
-        // Clearing the debugger's own list is not enough. A comparator armed
-        // by a session that has since exited is invisible to `delete`, stays
-        // armed across reset and reflash, and traps whatever the current image
-        // happens to put at that address. Observed here: a comparator armed
-        // against one fixture's spin loop kept trapping a completely different
-        // firmware that reused the address.
-        //
-        // So "clear all breakpoints" clears the hardware too, which is what
-        // the name promises.
-        await probe.clearBreakpoints();
-        const disarm = await probe.disarmDebugState();
-        return { content: [{ type: "text", text: disarm.ok
-          ? "Breakpoints cleared (debug comparators disarmed)"
-          : `Breakpoints cleared, but ${disarm.detail}` }] };
+        // Halt once before clearBreakpoints so GDB accepts `delete breakpoints`
+        // even when called while the target is running, avoiding duplicate halts.
+        const haltRes = await probe.halt();
+        if (!haltRes.success) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Failed to halt target before clearing breakpoints: ${JLinkMcpServer.resultText(haltRes, "halt failed")}` }],
+          };
+        }
+        const bpRes = await probe.clearBreakpoints();
+        const disarm = await probe.disarmDebugState({ skipHalt: true, verifyReadBack: true });
+        if (!bpRes.success || !disarm.ok) {
+          const issues = [
+            !bpRes.success ? `GDB clearBreakpoints failed (${JLinkMcpServer.resultText(bpRes, "unknown error")})` : "",
+            !disarm.ok ? disarm.detail : "",
+          ].filter(Boolean).join("; ");
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Breakpoint/debug cleanup incomplete: ${issues}` }],
+          };
+        }
+        return { content: [{ type: "text", text: "Breakpoints cleared (debug comparators disarmed)" }] };
       }
     );
 
@@ -921,24 +1062,47 @@ export class JLinkMcpServer {
     // GDB SERVER
     // ═══════════════════════════════════════════════════════════════
 
-    this.server.tool("gdb_server_start", `Start ${probe.displayName} GDB server`, {},
-      async () => { const g = this.requireDevice(); if (g) return g;
-        await this.ensureGdbSession(); const r = await probe.startGDBServer(); return { content: [{ type: "text", text: r.message }] }; }
+    this.server.tool(
+      "gdb_server_start",
+      `Start ${probe.displayName} GDB server`,
+      {
+        maxAttempts: z.number().int().min(1).max(5).optional()
+          .describe("Maximum start attempts (default 1; keep at 1 for strict single-shot hardware bringup)"),
+        seggerLog: z.boolean().optional()
+          .describe("Write JLinkGDBServerCL -log output to a unique file (never overwrites existing logs)"),
+        logDir: z.string().optional()
+          .describe("Directory for SEGGER -log files (implies seggerLog=true; uses unique filenames)"),
+      },
+      async ({ maxAttempts, seggerLog, logDir }) => {
+        const g = this.requireDevice(); if (g) return g;
+        await this.ensureGdbSession();
+        const opts: StartGDBServerOptions = {};
+        if (maxAttempts !== undefined) opts.maxAttempts = maxAttempts;
+        if (seggerLog !== undefined) opts.seggerLog = seggerLog;
+        if (logDir !== undefined) opts.logDir = logDir;
+        const r = await probe.startGDBServer(Object.keys(opts).length > 0 ? opts : undefined);
+        return { content: [{ type: "text", text: r.message }] };
+      }
     );
 
-    this.server.tool("gdb_server_stop", `Stop ${probe.displayName} GDB server and disconnect RTT`, {},
-      async () => {
-        const cleared = this.gdb.isConnected() ? await this.clearDebugState() : "";
-        this.rttClient.disconnect();
-        probe.rttConnected = false;
-        const r = probe.stopGDBServer();
-        return { content: [{ type: "text", text: `${r.message}${cleared}` }] };
-      }
+    this.server.tool(
+      "gdb_server_stop",
+      `Stop ${probe.displayName} GDB server and disconnect RTT`,
+      EXIT_POLICY_ARGS_SCHEMA,
+      async (args) => this.executeExitPolicy("gdb_server_stop", args)
     );
 
     this.server.tool("gdb_server_status", "Get GDB server, RTT, and telnet proxy status", {},
       async () => {
-        const status = { probeState: probe.getStatus(), rtt: this.rttClient.getStats(), telnetProxy: this.telnetProxy.getStatus() };
+        const lastStartDiagnostics = probe.getLastGDBServerDiagnostics();
+        const recentOutput = probe.getGDBServerOutput(50);
+        const status = {
+          probeState: probe.getStatus(),
+          rtt: this.rttClient.getStats(),
+          telnetProxy: this.telnetProxy.getStatus(),
+          ...(lastStartDiagnostics ? { lastStartDiagnostics } : {}),
+          ...(recentOutput.length > 0 ? { gdbServerRecentOutput: recentOutput } : {}),
+        };
         return { content: [{ type: "text", text: JSON.stringify(status, null, 2) }] };
       }
     );
@@ -956,6 +1120,7 @@ export class JLinkMcpServer {
         port: z.number().optional().describe("GDB server port (default: 2331)"),
       },
       async ({ elfFile, host, port }) => {
+        this.invalidateExitHandoff();
         // Auto-start GDB server if not running
         if (!probe.isGDBServerRunning()) {
           const g = this.requireDevice(); if (g) return g;
@@ -978,14 +1143,18 @@ export class JLinkMcpServer {
         timeout: z.number().optional().describe("Timeout in ms for run commands (default 15000)"),
       },
       async ({ command, timeout }) => {
-        // Don't early-return if disconnected — gdb.command() will auto-reconnect
-        const result = await this.gdb.command(command, timeout ?? 15000);
+        this.invalidateExitHandoff();
+        // Never auto-reconnect a dead/broken GDB session implicitly — force explicit gdb_connect.
+        const result = await this.gdb.command(command, timeout ?? 15000, { allowReconnect: false });
         let text = result.output;
         if (result.stopReason && result.stopReason !== "running") {
           text += `\n\nStopped: ${result.stopReason}`;
         }
         if (result.error) text += `\nError: ${result.error}`;
-        return { content: [{ type: "text", text: text || "(no output)" }] };
+        return {
+          ...(result.success ? {} : { isError: true }),
+          content: [{ type: "text", text: text || "(no output)" }],
+        };
       }
     );
 
@@ -996,10 +1165,21 @@ export class JLinkMcpServer {
         timeout: z.number().optional().describe("How long to wait in ms (default 30000)"),
       },
       async ({ timeout }) => {
+        this.invalidateExitHandoff();
         if (!this.gdb.isConnected()) {
-          return { content: [{ type: "text", text: "GDB not connected" }] };
+          const reason = this.gdb.getDisconnectReason();
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Failed: GDB not connected (reason: ${reason}; target state: unknown)` }],
+          };
         }
         const result = await this.gdb.wait(timeout ?? 30000);
+        if (!result.success) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Failed: ${result.error || result.output || "GDB wait failed (target state: unknown)"}` }],
+          };
+        }
         return { content: [{ type: "text", text: result.stopReason === "running" ? "Target still running" : `${result.output}` }] };
       }
     );
@@ -1012,6 +1192,7 @@ export class JLinkMcpServer {
         flash: z.boolean().optional().describe("Also flash the ELF to the target (default: false, symbols only)"),
       },
       async ({ elfFile, flash }) => {
+        this.invalidateExitHandoff();
         const loadSymbols = await this.gdb.loadSymbols(elfFile);
 
         // Announcing "Symbols loaded" for a load that did not happen is the
@@ -1039,6 +1220,7 @@ export class JLinkMcpServer {
         full: z.boolean().optional().describe("Include local variables in each frame (default false)"),
       },
       async ({ full }) => {
+        this.invalidateExitHandoff();
         const result = await this.gdb.backtrace(full ?? false);
         const text = JLinkMcpServer.resultText(result, "(no backtrace available)");
 
@@ -1063,19 +1245,8 @@ export class JLinkMcpServer {
     this.server.tool(
       "gdb_disconnect",
       "Disconnect the GDB client (does not stop the GDB server)",
-      {},
-      async () => {
-        // Clear breakpoints first. Debug resources — FPB comparators, vector
-        // catches — are not cleared by the reset a probe issues, so a session
-        // that just walks away leaves them armed. The target then takes a
-        // debug event with no debugger attached, which escalates straight to
-        // HardFault: observed on hardware as a board that ran fine until it
-        // had once been debugged, then HardFaulted three instructions into
-        // reset with CFSR clear and HFSR.DEBUGEVT set.
-        const cleared = this.gdb.isConnected() ? await this.clearDebugState() : "";
-        this.gdb.disconnect();
-        return { content: [{ type: "text", text: `GDB client disconnected${cleared}` }] };
-      }
+      EXIT_POLICY_ARGS_SCHEMA,
+      async (args) => this.executeExitPolicy("gdb_disconnect", args)
     );
 
     // ═══════════════════════════════════════════════════════════════
@@ -1084,6 +1255,7 @@ export class JLinkMcpServer {
 
     this.server.tool("rtt_connect", `Connect to RTT${probe.supportsRTT() ? "" : " (not supported by " + probe.displayName + ")"}`, {},
       async () => {
+        this.invalidateExitHandoff();
         if (!probe.supportsRTT()) return { content: [{ type: "text", text: `RTT is not supported by ${probe.displayName}` }] };
         if (!probe.isGDBServerRunning()) return { content: [{ type: "text", text: "GDB server must be running for RTT. Use start_debug_session or gdb_server_start first." }] };
         try {
@@ -1321,6 +1493,36 @@ export class JLinkMcpServer {
         }, null, 2) }] };
       }
     );
+
+    this.server.tool(
+      "gdb_short_halt_experiment",
+      "Atomic single-call short-Halt experiment: pre-warms GDB before target halt, starts single-shot GDB server with SEGGER -log (maxAttempts=1), attaches immediately, optionally inspects minimal core/fault state if soft budget allows, performs mandatory breakpoint clear + fast word-wide debug hardware disarm/verify, resumes via monitor go, cleanly detaches/quits GDB without $vKill/$k, stops the server, and measures real Halt->Go duration from the SEGGER log. Best-effort soft budget only; MCU final state remains 'unknown'.",
+      {
+        haltBudgetMs: z.number().int().min(100).max(10000).optional().default(2000)
+          .describe("Best-effort soft halt budget in ms (default: 2000; measured against SEGGER JLINK_Halt -> JLINK_Go/GoEx)"),
+        inspectProfile: z.enum(["none", "minimal-core"]).optional().default("none")
+          .describe("Optional inspection inside halt window: 'none' (default, minimal halt) or 'minimal-core' (skipped automatically if remaining soft budget is below minReserveForCleanupMs)"),
+        logDir: z.string().optional()
+          .describe("Optional directory for the unique SEGGER -log file used to measure Halt->Go duration"),
+        expectedDevice: z.string().optional()
+          .describe("Optional safety check requiring configured target device name to match"),
+        expectedInterface: z.string().optional()
+          .describe("Optional transport interface check (defaults to SWD when configured)"),
+        expectedSpeedKHz: z.number().int().positive().optional()
+          .describe("Optional speed consistency check in kHz"),
+        expectedSerialNumber: z.string().optional()
+          .describe("Optional safety check requiring configured probe serial number to match"),
+        requireSerialNumber: z.boolean().optional().default(false)
+          .describe("Require a non-empty configured probe serial number before running"),
+        port: z.number().int().min(1024).max(65535).optional()
+          .describe("Optional GDB port assertion matching configured server port"),
+        minReserveForCleanupMs: z.number().int().min(100).max(5000).optional().default(500)
+          .describe("Remaining soft budget threshold below which optional reads are skipped to protect mandatory cleanup + monitor go (default: 500)"),
+        goTimeoutMs: z.number().int().min(200).max(5000).optional().default(1500)
+          .describe("Timeout in ms for monitor go command (default: 1500)"),
+      },
+      async (args) => this.executeShortHaltExperiment(args)
+    );
   }
 
   /**
@@ -1401,41 +1603,1123 @@ export class JLinkMcpServer {
     return fallback;
   }
 
-  /**
-   * Drop every breakpoint before a session ends.
-   *
-   * Best-effort and never fatal: failing to tidy up must not stop the caller
-   * disconnecting. Returns a note to append to the tool's reply so the action
-   * is visible rather than silent.
-   */
-  private async clearDebugState(): Promise<string> {
-    const notes: string[] = [];
+  private invalidateExitHandoff(): void {
+    this.lastDisconnectHandoff = null;
+  }
 
-    // `delete breakpoints` is a command like any other, and a synchronous
-    // remote will not read one while the target runs. Halting is not optional
-    // here — it is what makes the rest of this function do anything at all.
-    await this.probe.halt();
-
+  private async withTeardownLock<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = this.teardownLock;
+    this.teardownLock = new Promise<void>((resolve) => { release = resolve; });
+    await prev;
     try {
-      const r = await this.probe.clearBreakpoints();
-      notes.push(r.success ? "breakpoints cleared" : "WARNING: could not clear breakpoints");
-    } catch {
-      notes.push("WARNING: could not clear breakpoints");
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private static formatExitReply(headline: string, outcome: ExitOutcome): {
+    isError?: true;
+    content: [{ type: "text"; text: string }];
+  } {
+    const body = `${headline}\n\n${JSON.stringify(outcome, null, 2)}`;
+    return outcome.exitRequestSucceeded
+      ? { content: [{ type: "text", text: body }] }
+      : { isError: true, content: [{ type: "text", text: body }] };
+  }
+
+  private async haltAndClearDebugState(): Promise<{
+    halted: boolean;
+    breakpointsCleared: boolean;
+    disarm: DisarmDebugResult;
+    haltError?: string;
+    bpError?: string;
+  }> {
+    const haltRes = await this.probe.halt();
+    if (!haltRes.success || !this.gdb.isConnected()) {
+      const reason = !haltRes.success
+        ? JLinkMcpServer.resultText(haltRes, "halt failed")
+        : `GDB disconnected during halt (${this.gdb.getDisconnectReason()})`;
+      return {
+        halted: false,
+        breakpointsCleared: false,
+        disarm: { ok: false, haltedVerified: false, detail: `skipped disarm because halt failed: ${reason}` },
+        haltError: reason,
+      };
     }
 
-    // Zero the FPB comparators directly as well. Clearing breakpoints through
-    // the debugger only removes the ones it knows about — a session that died
-    // abruptly, or one whose breakpoints were set by other means, leaves
-    // comparators armed that no `delete` will reach. Those are what turn a
-    // healthy board into one that HardFaults three instructions into reset,
-    // and a probe-issued reset does not clear them.
-    try {
-      const d = await this.probe.disarmDebugState();
-      notes.push(d.ok ? "debug hardware disarmed" : `WARNING: ${d.detail}`);
-    } catch {
-      notes.push("WARNING: could not disarm debug hardware");
+    let dhcsrHalted = await this.probe.verifyHalted();
+    if (dhcsrHalted === false) {
+      // Target may be executing after `monitor go` while GDBClient.targetRunning remained false,
+      // causing interrupt() to report "already stopped" without halting hardware. Issue one
+      // explicit `monitor halt` and re-verify DHCSR.S_HALT.
+      if (!this.gdb.isTargetRunning() && this.gdb.isConnected()) {
+        const monHalt = await this.gdb.command("monitor halt", 5000, { allowReconnect: false });
+        if (!monHalt.success || !this.gdb.isConnected()) {
+          const reason = !monHalt.success
+            ? monHalt.error || monHalt.output || "monitor halt failed"
+            : `GDB disconnected during monitor halt (${this.gdb.getDisconnectReason()})`;
+          return {
+            halted: false,
+            breakpointsCleared: false,
+            disarm: { ok: false, haltedVerified: false, detail: `skipped disarm: ${reason}` },
+            haltError: reason,
+          };
+        }
+        dhcsrHalted = await this.probe.verifyHalted();
+      }
+      if (dhcsrHalted === false || !this.gdb.isConnected()) {
+        return {
+          halted: false,
+          breakpointsCleared: false,
+          disarm: { ok: false, haltedVerified: false, detail: "CPU DHCSR.S_HALT remained 0 after halt()" },
+          haltError: "CPU halt verification failed (DHCSR.S_HALT=0)",
+        };
+      }
     }
-    return ` (${notes.join("; ")})`;
+
+    let breakpointsCleared = false;
+    let bpError: string | undefined;
+    try {
+      const bpRes = await this.probe.clearBreakpoints();
+      breakpointsCleared = bpRes.success && this.gdb.isConnected();
+      if (!bpRes.success) {
+        bpError = JLinkMcpServer.resultText(bpRes, "could not clear breakpoints");
+      } else if (!this.gdb.isConnected()) {
+        bpError = `GDB disconnected after clearBreakpoints (${this.gdb.getDisconnectReason()})`;
+      }
+    } catch (err) {
+      bpError = err instanceof Error ? err.message : String(err);
+    }
+
+    let disarm: DisarmDebugResult;
+    if (!this.gdb.isConnected()) {
+      disarm = {
+        ok: false,
+        haltedVerified: false,
+        detail: `skipped hardware disarm: GDB disconnected (${this.gdb.getDisconnectReason()})`,
+      };
+    } else {
+      try {
+        disarm = await this.probe.disarmDebugState({ skipHalt: true, verifyReadBack: true });
+      } catch (err) {
+        disarm = {
+          ok: false,
+          detail: `could not disarm debug hardware: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    return {
+      halted: true,
+      breakpointsCleared,
+      disarm,
+      ...(bpError ? { bpError } : {}),
+    };
+  }
+
+  private async executeExitPolicy(
+    scope: "gdb_disconnect" | "gdb_server_stop",
+    args: TeardownArgs
+  ): Promise<{ isError?: true; content: [{ type: "text"; text: string }] }> {
+    return this.withTeardownLock(async () => {
+      const explicitPolicy = args.exitPolicy;
+      const policy: ExitPolicy = explicitPolicy ?? "leave-halted";
+
+      // Strict default refusal for `reset`: enforce explicit authorization BEFORE touching
+      // RTT, breakpoints, GDB, or probe processes. Automatic reset-on-exit remains deferred
+      // until hardware post-reset detach and board power-latch safety are validated.
+      if (policy === "reset") {
+        const msg = args.authorizeReset !== true
+          ? "exitPolicy 'reset' is forbidden by default and requires explicit authorizeReset: true; target, GDB, and probe were not touched."
+          : "exitPolicy 'reset' execution during disconnect/stop is deferred pending hardware verification of post-reset detach and power-latch safety; target, GDB, and probe were not touched.";
+        const outcome: ExitOutcome = {
+          scope,
+          exitPolicy: "reset",
+          exitRequestSucceeded: false,
+          preDetachMcuState: "unknown",
+          intendedMcuState: "unknown",
+          finalMcuState: "unknown",
+          finalMcuStateConfirmed: false,
+          breakpointsCleared: false,
+          debugHardwareDisarmed: false,
+          gdbDetached: false,
+          gdbProcessExited: !this.gdb.isConnected(),
+          ...(scope === "gdb_server_stop"
+            ? { serverStopped: !this.probe.isGDBServerRunning(), probeReleased: !this.probe.isGDBServerRunning() }
+            : {}),
+          rttDisconnected: !this.rttClient.isConnected(),
+          rttWasActive: this.probe.rttConnected || this.rttClient.isConnected(),
+          warnings: [],
+          errors: [msg],
+          steps: ["rejected reset exit policy before mutating target or server"],
+        };
+        return JLinkMcpServer.formatExitReply(`Exit rejected [exitPolicy=reset]: ${msg}`, outcome);
+      }
+
+      const steps: string[] = [];
+      const warnings: string[] = [];
+      const errors: string[] = [];
+
+      // Step 0: Always stop local RTT client BEFORE touching CPU state or resume/detach
+      // so stop-mode RTT polling from our client does not race teardown.
+      const rttWasActive = this.probe.rttConnected || this.rttClient.isConnected();
+      if (rttWasActive) {
+        this.rttClient.disconnect();
+        this.probe.rttConnected = false;
+        steps.push("disconnected RTT client before target teardown");
+        if (scope === "gdb_disconnect") {
+          warnings.push(
+            "RTT was active on this session; closing the telnet client does not confirm JLinkGDBServer stopped internal SetAllowStopMode RTT polling until gdb_server_stop runs."
+          );
+        }
+      }
+
+      const stopServerSafe = async () => {
+        const sr = await this.probe.stopGDBServerAndWait();
+        steps.push(sr.attempted ? `stopGDBServerAndWait: ${sr.message}` : "GDB Server was not running");
+        if (!sr.success) {
+          errors.push(sr.message);
+        } else if (sr.forcedKill) {
+          warnings.push("GDB Server required SIGKILL escalation after SIGTERM timeout");
+        }
+        return sr;
+      };
+
+      // Case A: GDB client is actively connected -> execute full serialized teardown sequence.
+      if (this.gdb.isConnected()) {
+        const clean = await this.haltAndClearDebugState();
+        if (clean.disarm.readOnlyWarnings?.length) {
+          warnings.push(...clean.disarm.readOnlyWarnings);
+        }
+
+        if (!clean.halted) {
+          if (clean.haltError) errors.push(clean.haltError);
+          const gd = await this.gdb.disconnectGracefully({ detach: false });
+          warnings.push(...gd.warnings);
+          if (gd.error) errors.push(gd.error);
+          steps.push(`halt failed; reaped GDB locally without detach/quit ($vKill prevented); processExited=${gd.processExited}`);
+
+          let sr: Awaited<ReturnType<ProbeBackend["stopGDBServerAndWait"]>> | undefined;
+          if (scope === "gdb_server_stop") sr = await stopServerSafe();
+
+          const handoff: DisconnectHandoff = {
+            policy,
+            clean: false,
+            preDetachMcuState: "unknown",
+            intendedMcuState: "unknown",
+            breakpointsCleared: false,
+            debugHardwareDisarmed: false,
+            gdbDetached: false,
+            rttWasActive,
+            warnings: [...warnings],
+          };
+          this.lastDisconnectHandoff = scope === "gdb_disconnect" ? handoff : null;
+
+          const outcome: ExitOutcome = {
+            scope,
+            exitPolicy: policy,
+            exitRequestSucceeded: false,
+            preDetachMcuState: "unknown",
+            intendedMcuState: "unknown",
+            finalMcuState: "unknown",
+            finalMcuStateConfirmed: false,
+            breakpointsCleared: false,
+            debugHardwareDisarmed: false,
+            gdbDetached: false,
+            gdbProcessExited: gd.processExited,
+            ...(scope === "gdb_server_stop" && sr ? { serverStopped: !sr.attempted || sr.exited, probeReleased: sr.exited } : {}),
+            rttDisconnected: true,
+            rttWasActive,
+            warnings,
+            errors,
+            steps,
+          };
+          return JLinkMcpServer.formatExitReply(
+            `${scope === "gdb_server_stop" ? "GDB Server stopped with errors" : "GDB client disconnected with errors"} [exitPolicy=${policy}; mcuState=unknown]`,
+            outcome
+          );
+        }
+
+        steps.push("halted CPU once and verified stop state");
+        if (clean.breakpointsCleared) steps.push("cleared GDB breakpoints");
+        else if (clean.bpError) errors.push(clean.bpError);
+
+        if (clean.disarm.ok) steps.push(`disarmed cortex-m debug hardware (${clean.disarm.detail})`);
+        else errors.push(clean.disarm.detail);
+
+        let preDetachMcuState: "halted" | "running_requested" | "unknown" = "halted";
+        let intendedMcuState: "halted" | "running" | "unknown" = "unknown";
+        let resumedOk = false;
+
+        if (policy === "leave-running") {
+          if (!clean.breakpointsCleared || !clean.disarm.ok) {
+            errors.push(
+              "aborted leave-running before monitor go because breakpoints or debug hardware were not cleanly disarmed"
+            );
+            const canDetach = this.gdb.isConnected();
+            const gd = await this.gdb.disconnectGracefully({ detach: canDetach });
+            warnings.push(...gd.warnings);
+            if (gd.error) errors.push(gd.error);
+            steps.push(`aborted resume while halted; GDB teardown detached=${gd.detached}, exited=${gd.processExited}`);
+
+            let sr: Awaited<ReturnType<ProbeBackend["stopGDBServerAndWait"]>> | undefined;
+            if (scope === "gdb_server_stop") sr = await stopServerSafe();
+
+            this.lastDisconnectHandoff = scope === "gdb_disconnect" ? {
+              policy,
+              clean: false,
+              preDetachMcuState: "halted",
+              intendedMcuState: gd.detached && !rttWasActive ? "halted" : "unknown",
+              breakpointsCleared: clean.breakpointsCleared,
+              debugHardwareDisarmed: clean.disarm.ok,
+              ...(clean.disarm.demcrState ? { demcrState: clean.disarm.demcrState } : {}),
+              gdbDetached: gd.detached,
+              rttWasActive,
+              warnings: [...warnings],
+            } : null;
+
+            const outcome: ExitOutcome = {
+              scope,
+              exitPolicy: policy,
+              exitRequestSucceeded: false,
+              preDetachMcuState: "halted",
+              intendedMcuState: gd.detached && !rttWasActive ? "halted" : "unknown",
+              finalMcuState: "unknown",
+              finalMcuStateConfirmed: false,
+              breakpointsCleared: clean.breakpointsCleared,
+              debugHardwareDisarmed: clean.disarm.ok,
+              ...(clean.disarm.demcrState ? { demcrState: clean.disarm.demcrState } : {}),
+              gdbDetached: gd.detached,
+              gdbProcessExited: gd.processExited,
+              ...(scope === "gdb_server_stop" && sr ? { serverStopped: !sr.attempted || sr.exited, probeReleased: sr.exited } : {}),
+              rttDisconnected: true,
+              rttWasActive,
+              warnings,
+              errors,
+              steps,
+            };
+            return JLinkMcpServer.formatExitReply(
+              `${scope === "gdb_server_stop" ? "GDB Server stop" : "GDB disconnect"} aborted leave-running before resume (cleanup failed)`,
+              outcome
+            );
+          }
+
+          const goRes = await this.probe.resumeNonBlocking();
+          if (!goRes.success || !this.gdb.isConnected()) {
+            const goErr = !goRes.success
+              ? JLinkMcpServer.resultText(goRes, "monitor go failed")
+              : `GDB disconnected during monitor go (${this.gdb.getDisconnectReason()})`;
+            errors.push(`leave-running monitor go failed: ${goErr}`);
+            preDetachMcuState = "unknown";
+            intendedMcuState = "unknown";
+            steps.push("monitor go failed; degrading MCU state to unknown");
+          } else {
+            resumedOk = true;
+            preDetachMcuState = "running_requested";
+            steps.push("issued non-blocking monitor go while GDB prompt remained responsive");
+          }
+        }
+
+        const gd = await this.gdb.disconnectGracefully({ detach: this.gdb.isConnected() });
+        warnings.push(...gd.warnings);
+        if (gd.error) errors.push(gd.error);
+        steps.push(`GDB detach=${gd.detached}, quitSent=${gd.quitSent}, processExited=${gd.processExited}`);
+
+        let sr: Awaited<ReturnType<ProbeBackend["stopGDBServerAndWait"]>> | undefined;
+        if (scope === "gdb_server_stop") sr = await stopServerSafe();
+
+        const cleanupOk = clean.breakpointsCleared && clean.disarm.ok;
+        const serverOk = scope !== "gdb_server_stop" || (sr?.success ?? false);
+        const exitRequestSucceeded =
+          cleanupOk &&
+          gd.success &&
+          serverOk &&
+          (policy === "leave-halted" || resumedOk);
+
+        if (policy === "leave-running") {
+          intendedMcuState = exitRequestSucceeded ? "running" : "unknown";
+          if (exitRequestSucceeded) {
+            warnings.push(
+              "monitor go and GDB detach ($D) succeeded, but post-detach/post-stop physical execution requires live target confirmation; finalMcuState remains unknown."
+            );
+          }
+        } else {
+          intendedMcuState =
+            cleanupOk && gd.success && serverOk && !(scope === "gdb_disconnect" && rttWasActive)
+              ? "halted"
+              : "unknown";
+          if (exitRequestSucceeded) {
+            warnings.push(
+              "halted state confirmed before detach, but physical MCU state after GDB detach / server exit is unconfirmed without post-exit probe; finalMcuState remains unknown."
+            );
+          }
+        }
+
+        this.lastDisconnectHandoff = scope === "gdb_disconnect"
+          ? {
+              policy,
+              clean: exitRequestSucceeded,
+              preDetachMcuState,
+              intendedMcuState,
+              breakpointsCleared: clean.breakpointsCleared,
+              debugHardwareDisarmed: clean.disarm.ok,
+              ...(clean.disarm.demcrState ? { demcrState: clean.disarm.demcrState } : {}),
+              gdbDetached: gd.detached,
+              rttWasActive,
+              warnings: [...warnings],
+            }
+          : null;
+
+        const outcome: ExitOutcome = {
+          scope,
+          exitPolicy: policy,
+          exitRequestSucceeded,
+          preDetachMcuState,
+          intendedMcuState,
+          finalMcuState: "unknown",
+          finalMcuStateConfirmed: false,
+          breakpointsCleared: clean.breakpointsCleared,
+          debugHardwareDisarmed: clean.disarm.ok,
+          ...(clean.disarm.demcrState ? { demcrState: clean.disarm.demcrState } : {}),
+          gdbDetached: gd.detached,
+          gdbProcessExited: gd.processExited,
+          ...(scope === "gdb_server_stop" && sr ? { serverStopped: !sr.attempted || sr.exited, probeReleased: sr.exited } : {}),
+          rttDisconnected: true,
+          rttWasActive,
+          warnings,
+          errors,
+          steps,
+        };
+
+        const cleanupNotes: string[] = [];
+        cleanupNotes.push(clean.breakpointsCleared ? "breakpoints cleared" : "WARNING: could not clear breakpoints");
+        cleanupNotes.push(clean.disarm.ok ? "debug hardware disarmed" : `WARNING: ${clean.disarm.detail}`);
+        const base = scope === "gdb_server_stop"
+          ? `${sr?.message ?? "GDB Server stopped"} [exitPolicy=${policy}]`
+          : `GDB client disconnected [exitPolicy=${policy}]`;
+        return JLinkMcpServer.formatExitReply(`${base} (${cleanupNotes.join("; ")})`, outcome);
+      }
+
+      // Case B: GDB is NOT connected (`unexpected_exit`, `remote_lost`, `clean_detached_exit`, or `idle`).
+      const gdbReason = this.gdb.getDisconnectReason();
+      const handoff = this.lastDisconnectHandoff;
+      // Ensure no lingering unconnected GDB child proc remains without triggering auto-reconnect.
+      const reapRes = await this.gdb.disconnectGracefully({ detach: false });
+      warnings.push(...reapRes.warnings);
+
+      if (scope === "gdb_disconnect") {
+        if (gdbReason === "unexpected_exit" || gdbReason === "remote_lost" || gdbReason === "disconnect_failed" || gdbReason === "forced_exit") {
+          const msg = `GDB connection already dropped (${gdbReason}) prior to gdb_disconnect; target state is unknown`;
+          errors.push(msg);
+          this.lastDisconnectHandoff = {
+            policy,
+            clean: false,
+            preDetachMcuState: "unknown",
+            intendedMcuState: "unknown",
+            breakpointsCleared: false,
+            debugHardwareDisarmed: false,
+            gdbDetached: false,
+            rttWasActive,
+            warnings: [...warnings],
+          };
+          return JLinkMcpServer.formatExitReply(msg, {
+            scope,
+            exitPolicy: policy,
+            exitRequestSucceeded: false,
+            preDetachMcuState: "unknown",
+            intendedMcuState: "unknown",
+            finalMcuState: "unknown",
+            finalMcuStateConfirmed: false,
+            breakpointsCleared: false,
+            debugHardwareDisarmed: false,
+            gdbDetached: false,
+            gdbProcessExited: reapRes.processExited,
+            rttDisconnected: true,
+            rttWasActive,
+            warnings,
+            errors,
+            steps: [...steps, msg],
+          });
+        }
+
+        if (gdbReason === "clean_detached_exit" && handoff?.clean) {
+          if (explicitPolicy && explicitPolicy !== handoff.policy) {
+            const msg = `GDB client already detached cleanly under '${handoff.policy}'; cannot retrospectively apply '${explicitPolicy}'`;
+            errors.push(msg);
+            return JLinkMcpServer.formatExitReply(msg, {
+              scope,
+              exitPolicy: policy,
+              exitRequestSucceeded: false,
+              preDetachMcuState: handoff.preDetachMcuState,
+              intendedMcuState: "unknown",
+              finalMcuState: "unknown",
+              finalMcuStateConfirmed: false,
+              breakpointsCleared: handoff.breakpointsCleared,
+              debugHardwareDisarmed: handoff.debugHardwareDisarmed,
+              gdbDetached: handoff.gdbDetached,
+              gdbProcessExited: reapRes.processExited,
+              rttDisconnected: true,
+              rttWasActive: rttWasActive || handoff.rttWasActive,
+              warnings,
+              errors,
+              steps: [...steps, msg],
+            });
+          }
+          return JLinkMcpServer.formatExitReply(
+            `GDB client already disconnected cleanly [exitPolicy=${handoff.policy}]`,
+            {
+              scope,
+              exitPolicy: handoff.policy,
+              exitRequestSucceeded: true,
+              preDetachMcuState: handoff.preDetachMcuState,
+              intendedMcuState: handoff.intendedMcuState,
+              finalMcuState: "unknown",
+              finalMcuStateConfirmed: false,
+              breakpointsCleared: handoff.breakpointsCleared,
+              debugHardwareDisarmed: handoff.debugHardwareDisarmed,
+              ...(handoff.demcrState ? { demcrState: handoff.demcrState } : {}),
+              gdbDetached: handoff.gdbDetached,
+              gdbProcessExited: reapRes.processExited,
+              rttDisconnected: true,
+              rttWasActive: rttWasActive || handoff.rttWasActive,
+              warnings: [...handoff.warnings, ...warnings],
+              errors: [],
+              steps: [...steps, "idempotent gdb_disconnect preserved prior clean detach handoff"],
+            }
+          );
+        }
+
+        // Idle (never connected): reject `leave-running`, allow idempotent `leave-halted` / `{}`.
+        if (policy === "leave-running") {
+          const msg = "Cannot execute exitPolicy='leave-running': GDB client is not connected";
+          errors.push(msg);
+          return JLinkMcpServer.formatExitReply(msg, {
+            scope,
+            exitPolicy: policy,
+            exitRequestSucceeded: false,
+            preDetachMcuState: "unknown",
+            intendedMcuState: "unknown",
+            finalMcuState: "unknown",
+            finalMcuStateConfirmed: false,
+            breakpointsCleared: false,
+            debugHardwareDisarmed: false,
+            gdbDetached: false,
+            gdbProcessExited: reapRes.processExited,
+            rttDisconnected: true,
+            rttWasActive,
+            warnings,
+            errors,
+            steps: [...steps, msg],
+          });
+        }
+
+        return JLinkMcpServer.formatExitReply("GDB client was not connected", {
+          scope,
+          exitPolicy: policy,
+          exitRequestSucceeded: true,
+          preDetachMcuState: "unknown",
+          intendedMcuState: "unknown",
+          finalMcuState: "unknown",
+          finalMcuStateConfirmed: false,
+          breakpointsCleared: false,
+          debugHardwareDisarmed: false,
+          gdbDetached: false,
+          gdbProcessExited: reapRes.processExited,
+          rttDisconnected: true,
+          rttWasActive,
+          warnings,
+          errors,
+          steps: [...steps, "GDB client was not connected (no-op)"],
+        });
+      }
+
+      // scope === "gdb_server_stop" when GDB is not connected
+      const serverWasRunning = this.probe.isGDBServerRunning();
+      const sr = await stopServerSafe();
+
+      if (gdbReason === "unexpected_exit" || gdbReason === "remote_lost" || gdbReason === "disconnect_failed" || gdbReason === "forced_exit" || (handoff && !handoff.clean)) {
+        const msg = `GDB connection had dropped (${gdbReason}) before gdb_server_stop; breakpoints/hardware state unknown`;
+        errors.push(msg);
+        this.lastDisconnectHandoff = null;
+        return JLinkMcpServer.formatExitReply(`${sr.message} (${msg})`, {
+          scope,
+          exitPolicy: policy,
+          exitRequestSucceeded: false,
+          preDetachMcuState: "unknown",
+          intendedMcuState: "unknown",
+          finalMcuState: "unknown",
+          finalMcuStateConfirmed: false,
+          breakpointsCleared: false,
+          debugHardwareDisarmed: false,
+          gdbDetached: false,
+          gdbProcessExited: reapRes.processExited,
+          serverStopped: sr.exited,
+          probeReleased: sr.exited,
+          rttDisconnected: true,
+          rttWasActive,
+          warnings,
+          errors,
+          steps,
+        });
+      }
+
+      if (handoff?.clean) {
+        if (explicitPolicy && explicitPolicy !== handoff.policy) {
+          const msg = `Prior gdb_disconnect used '${handoff.policy}'; gdb_server_stop cannot retrospectively switch to '${explicitPolicy}' without live GDB`;
+          errors.push(msg);
+          this.lastDisconnectHandoff = null;
+          return JLinkMcpServer.formatExitReply(`${sr.message} (${msg})`, {
+            scope,
+            exitPolicy: policy,
+            exitRequestSucceeded: false,
+            preDetachMcuState: handoff.preDetachMcuState,
+            intendedMcuState: "unknown",
+            finalMcuState: "unknown",
+            finalMcuStateConfirmed: false,
+            breakpointsCleared: handoff.breakpointsCleared,
+            debugHardwareDisarmed: handoff.debugHardwareDisarmed,
+            gdbDetached: handoff.gdbDetached,
+            gdbProcessExited: reapRes.processExited,
+            serverStopped: serverWasRunning ? sr.exited : false,
+            probeReleased: sr.exited,
+            rttDisconnected: true,
+            rttWasActive: rttWasActive || handoff.rttWasActive,
+            warnings: [...handoff.warnings, ...warnings],
+            errors,
+            steps,
+          });
+        }
+
+        const effectivePolicy = explicitPolicy ?? handoff.policy;
+        steps.push(`completed gdb_server_stop using clean '${handoff.policy}' handoff from prior gdb_disconnect`);
+        // Consume active server running state; subsequent idempotent gdb_server_stop calls see not running.
+        if (!serverWasRunning) {
+          steps.push("GDB Server was already stopped");
+        }
+        return JLinkMcpServer.formatExitReply(
+          `${sr.message} [exitPolicy=${effectivePolicy}]`,
+          {
+            scope,
+            exitPolicy: effectivePolicy,
+            exitRequestSucceeded: sr.success,
+            preDetachMcuState: handoff.preDetachMcuState,
+            intendedMcuState: sr.success ? handoff.intendedMcuState : "unknown",
+            finalMcuState: "unknown",
+            finalMcuStateConfirmed: false,
+            breakpointsCleared: handoff.breakpointsCleared,
+            debugHardwareDisarmed: handoff.debugHardwareDisarmed,
+            ...(handoff.demcrState ? { demcrState: handoff.demcrState } : {}),
+            gdbDetached: handoff.gdbDetached,
+            gdbProcessExited: reapRes.processExited,
+            serverStopped: serverWasRunning ? sr.exited : false,
+            probeReleased: sr.exited,
+            rttDisconnected: true,
+            rttWasActive: rttWasActive || handoff.rttWasActive,
+            warnings: [...handoff.warnings, ...warnings],
+            errors,
+            steps,
+          }
+        );
+      }
+
+      // No GDB client was connected and no clean disconnect handoff exists
+      if (policy === "leave-running") {
+        const msg = "Cannot execute exitPolicy='leave-running': no connected GDB client or clean leave-running handoff; GDB Server stopped cleanly and MCU state is unknown";
+        errors.push(msg);
+        return JLinkMcpServer.formatExitReply(`${sr.message} (${msg})`, {
+          scope,
+          exitPolicy: policy,
+          exitRequestSucceeded: false,
+          preDetachMcuState: "unknown",
+          intendedMcuState: "unknown",
+          finalMcuState: "unknown",
+          finalMcuStateConfirmed: false,
+          breakpointsCleared: false,
+          debugHardwareDisarmed: false,
+          gdbDetached: false,
+          gdbProcessExited: reapRes.processExited,
+          serverStopped: serverWasRunning ? sr.exited : false,
+          probeReleased: sr.exited,
+          rttDisconnected: true,
+          rttWasActive,
+          warnings,
+          errors,
+          steps,
+        });
+      }
+
+      if (serverWasRunning) {
+        warnings.push("GDB client was never connected before gdb_server_stop; target debug state/halt status could not be cleared via GDB.");
+      }
+      return JLinkMcpServer.formatExitReply(sr.message, {
+        scope,
+        exitPolicy: policy,
+        exitRequestSucceeded: sr.success,
+        preDetachMcuState: "unknown",
+        intendedMcuState: "unknown",
+        finalMcuState: "unknown",
+        finalMcuStateConfirmed: false,
+        breakpointsCleared: false,
+        debugHardwareDisarmed: false,
+        gdbDetached: false,
+        gdbProcessExited: reapRes.processExited,
+        serverStopped: serverWasRunning ? sr.exited : false,
+        probeReleased: sr.exited,
+        rttDisconnected: true,
+        rttWasActive,
+        warnings,
+        errors,
+        steps,
+      });
+    });
+  }
+
+  private async executeShortHaltExperiment(args: {
+    haltBudgetMs: number;
+    inspectProfile: "none" | "minimal-core";
+    logDir?: string;
+    expectedDevice?: string;
+    expectedInterface?: string;
+    expectedSpeedKHz?: number;
+    expectedSerialNumber?: string;
+    requireSerialNumber: boolean;
+    port?: number;
+    minReserveForCleanupMs: number;
+    goTimeoutMs: number;
+  }): Promise<{ isError?: true; content: [{ type: "text"; text: string }] }> {
+    return this.withTeardownLock(async () => {
+      const nowMs = () => Number(process.hrtime.bigint()) / 1_000_000;
+      const round3 = (v: number) => Math.round(v * 1000) / 1000;
+      const experimentStartMs = nowMs();
+
+      this.invalidateExitHandoff();
+
+      const cfg = this.probe.getConnectionConfig();
+      const phaseTimingsMs: ShortHaltExperimentOutcome["phaseTimingsMs"] = {
+        preflightMs: 0,
+        totalExperimentMs: 0,
+      };
+      const warnings: string[] = [
+        "Timing guarantee is best-effort soft budget on host OS/Node.js; real target Halt duration is measured strictly from SEGGER -log JLINK_Halt -> JLINK_Go/JLINK_GoEx.",
+      ];
+      const errors: string[] = [];
+      const steps: string[] = [];
+      const skippedOptionalChecks: string[] = [];
+      let disarmReadOnlyWarnings: string[] = [];
+      let disarmDemcrState: DemcrDisarmState | undefined;
+
+      let preWarmSucceeded = false;
+      let serverStarted = false;
+      let attached = false;
+      let haltedVerified = false;
+      let breakpointsCleared = false;
+      let debugHardwareDisarmed = false;
+      let goIssued = false;
+      let goAcknowledged = false;
+      let gdbDetached = false;
+      let gdbProcessExited = false;
+      let serverStopped = !this.probe.isGDBServerRunning();
+      let probeReleased = !this.probe.isGDBServerRunning();
+      let intendedMcuState: ShortHaltExperimentOutcome["intendedMcuState"] = "unknown";
+      let optionalReadSummary: ShortHaltExperimentOutcome["optionalReadSummary"] | undefined;
+      let seggerLog: SeggerHaltTimingResult | null = null;
+      let seggerLogPath: string | undefined;
+      let serverStartEpochMs: number | null = null;
+      let softElapsedSinceServerStartMs: number | null = null;
+
+      const buildReply = (headline: string): { isError?: true; content: [{ type: "text"; text: string }] } => {
+        phaseTimingsMs.totalExperimentMs = round3(nowMs() - experimentStartMs);
+        const withinSeggerBudget =
+          seggerLog !== null &&
+          seggerLog.logExists &&
+          seggerLog.validSingleHaltGoSequence &&
+          seggerLog.haltDurationMs !== null &&
+          seggerLog.haltDurationMs <= args.haltBudgetMs &&
+          !seggerLog.vKillOrKillPacketDetected &&
+          !seggerLog.unintendedResetDetected &&
+          !seggerLog.secondaryHaltDetected;
+
+        const budgetSatisfied =
+          goAcknowledged &&
+          breakpointsCleared &&
+          debugHardwareDisarmed &&
+          gdbDetached &&
+          gdbProcessExited &&
+          serverStopped &&
+          probeReleased &&
+          withinSeggerBudget &&
+          errors.length === 0;
+
+        const experimentSucceeded = budgetSatisfied;
+        const outcome: ShortHaltExperimentOutcome = {
+          tool: "gdb_short_halt_experiment",
+          experimentSucceeded,
+          budgetSatisfied,
+          timingGuarantee: "best-effort-soft-budget",
+          haltBudgetMs: args.haltBudgetMs,
+          haltDurationMs: seggerLog?.haltDurationMs ?? null,
+          haltToGoCompleteMs: seggerLog?.haltToGoCompleteMs ?? null,
+          softElapsedSinceServerStartMs,
+          inspectProfile: args.inspectProfile,
+          skippedOptionalChecks,
+          ...(optionalReadSummary ? { optionalReadSummary } : {}),
+          config: {
+            probeType: this.probe.displayName,
+            device: cfg.device,
+            ...(cfg.interface ? { interface: cfg.interface } : {}),
+            ...(cfg.speedKHz !== undefined ? { speedKHz: cfg.speedKHz } : {}),
+            ...(cfg.serialNumber ? { serialNumber: cfg.serialNumber } : {}),
+            gdbPort: cfg.gdbPort,
+          },
+          finalMcuState: "unknown",
+          finalMcuStateConfirmed: false,
+          intendedMcuState,
+          preWarmSucceeded,
+          serverStarted,
+          attached,
+          haltedVerified,
+          breakpointsCleared,
+          debugHardwareDisarmed,
+          disarmReadOnlyWarnings,
+          ...(disarmDemcrState ? { demcrState: disarmDemcrState } : {}),
+          goIssued,
+          goAcknowledged,
+          gdbDetached,
+          gdbProcessExited,
+          serverStopped,
+          probeReleased,
+          seggerLog,
+          phaseTimingsMs,
+          warnings,
+          errors,
+          steps,
+        };
+        const text = `${headline}\n\n${JSON.stringify(outcome, null, 2)}`;
+        return experimentSucceeded
+          ? { content: [{ type: "text", text }] }
+          : { isError: true, content: [{ type: "text", text }] };
+      };
+
+      // Step 1: Preflight configuration & busy/conflict guards (zero hardware mutation)
+      const preflightErrors: string[] = [];
+      if (!this.probe.isDeviceConfigured() || !cfg.device || cfg.device === "Unspecified") {
+        preflightErrors.push("No target device configured; set_device is required before gdb_short_halt_experiment");
+      }
+      if (args.expectedDevice && cfg.device !== args.expectedDevice) {
+        preflightErrors.push(`Configured device '${cfg.device}' does not match expectedDevice '${args.expectedDevice}'`);
+      }
+      if (cfg.interface && cfg.interface.toUpperCase() !== (args.expectedInterface ?? "SWD").toUpperCase()) {
+        preflightErrors.push(
+          `Configured transport interface '${cfg.interface}' conflicts with required '${args.expectedInterface ?? "SWD"}'`
+        );
+      } else if (!cfg.interface && args.expectedInterface) {
+        preflightErrors.push(`Probe transport interface is unknown; cannot verify expectedInterface '${args.expectedInterface}'`);
+      }
+      if (cfg.speedKHz !== undefined && (!Number.isFinite(cfg.speedKHz) || cfg.speedKHz <= 0)) {
+        preflightErrors.push(`Invalid configured interface speed '${cfg.speedKHz}'`);
+      }
+      if (args.expectedSpeedKHz !== undefined && cfg.speedKHz !== args.expectedSpeedKHz) {
+        preflightErrors.push(`Configured speed '${cfg.speedKHz ?? "unknown"}' kHz does not match expectedSpeedKHz ${args.expectedSpeedKHz}`);
+      }
+      if (args.requireSerialNumber && (!cfg.serialNumber || !cfg.serialNumber.trim())) {
+        preflightErrors.push("Probe serial number is required (requireSerialNumber=true) but none is configured");
+      }
+      if (args.expectedSerialNumber && cfg.serialNumber !== args.expectedSerialNumber) {
+        preflightErrors.push(
+          `Configured probe serial '${cfg.serialNumber ?? "(none)"}' does not match expectedSerialNumber '${args.expectedSerialNumber}'`
+        );
+      }
+      if (!Number.isInteger(cfg.gdbPort) || cfg.gdbPort < 1 || cfg.gdbPort > 65535) {
+        preflightErrors.push(`Invalid configured GDB port '${cfg.gdbPort}'`);
+      }
+      if (args.port !== undefined && args.port !== cfg.gdbPort) {
+        preflightErrors.push(`Requested port ${args.port} conflicts with configured probe GDB port ${cfg.gdbPort}`);
+      }
+
+      if (this.probe.isGDBServerRunning()) {
+        preflightErrors.push("A GDB server is already running; close active debug session before starting gdb_short_halt_experiment");
+      }
+      if (this.gdb.isConnected() || this.gdb.isPreWarmed()) {
+        preflightErrors.push("A GDB client session is already open; close active session before starting gdb_short_halt_experiment");
+      }
+      if (this.rttClient.isConnected() || this.probe.rttConnected) {
+        preflightErrors.push("RTT client is currently connected; stop RTT session before starting gdb_short_halt_experiment");
+      }
+      if (this.telnetProxy.getStatus().running) {
+        preflightErrors.push("Telnet proxy is currently running; stop it before starting gdb_short_halt_experiment");
+      }
+
+      phaseTimingsMs.preflightMs = round3(nowMs() - experimentStartMs);
+      if (preflightErrors.length > 0) {
+        errors.push(...preflightErrors);
+        steps.push(`preflight rejected experiment: ${preflightErrors.join("; ")}`);
+        gdbProcessExited = !this.gdb.isConnected() && !this.gdb.isPreWarmed();
+        return buildReply(`gdb_short_halt_experiment preflight rejected: ${preflightErrors[0]}`);
+      }
+      steps.push("preflight verified configuration and idle probe/session state");
+
+      let headline = "gdb_short_halt_experiment completed";
+      try {
+        // Step 2: Pre-warm GDB BEFORE touching hardware (target stays running)
+        const preWarmStart = nowMs();
+        const warmRes = await this.gdb.preWarm();
+        phaseTimingsMs.preWarmMs = round3(nowMs() - preWarmStart);
+        if (!warmRes.success) {
+          errors.push(`GDB pre-warm failed: ${warmRes.error || warmRes.output || "unknown error"}`);
+          steps.push("GDB pre-warm failed before touching probe/target");
+          const discard = await this.gdb.discardPreWarmed({ sendQuit: true, timeoutMs: 1500 });
+          gdbProcessExited = discard.exited;
+          headline = "gdb_short_halt_experiment failed during GDB pre-warm";
+        } else {
+          preWarmSucceeded = true;
+          steps.push(`pre-warmed GDB MI session in ${phaseTimingsMs.preWarmMs}ms (target untouched)`);
+
+          // Step 3: Start single-shot GDB Server with unique SEGGER -log (maxAttempts=1)
+          const srvStart = nowMs();
+          serverStartEpochMs = srvStart;
+          const startRes = await this.probe.startGDBServer({
+            maxAttempts: 1,
+            seggerLog: true,
+            ...(args.logDir ? { logDir: args.logDir } : {}),
+          });
+          phaseTimingsMs.serverStartMs = round3(nowMs() - srvStart);
+
+          const diag = this.probe.getLastGDBServerDiagnostics();
+          seggerLogPath = diag?.seggerLogPaths?.[0];
+
+          if (!startRes.success) {
+            errors.push(`GDB Server failed to start (maxAttempts=1): ${startRes.message}`);
+            steps.push("single-shot GDB server start failed");
+            const discard = await this.gdb.discardPreWarmed({ sendQuit: true, timeoutMs: 1500 });
+            gdbProcessExited = discard.exited;
+            headline = "gdb_short_halt_experiment failed: GDB Server failed to start";
+          } else {
+            serverStarted = true;
+            serverStopped = false;
+            probeReleased = false;
+            steps.push(`started single-shot GDB server in ${phaseTimingsMs.serverStartMs}ms`);
+
+            // Step 4: Attach pre-warmed GDB immediately (zero artificial sleep)
+            const attachStart = nowMs();
+            const attachRes = await this.gdb.attachRemote("localhost", cfg.gdbPort, undefined, 5000);
+            phaseTimingsMs.attachMs = round3(nowMs() - attachStart);
+            if (!attachRes.success || !this.gdb.isConnected()) {
+              errors.push(`GDB attachRemote failed: ${attachRes.error || attachRes.output || "attach failed"}`);
+              steps.push("attachRemote failed; aborting resume and reaping pre-warmed GDB without quit/$vKill");
+              const discard = await this.gdb.discardPreWarmed({ sendQuit: false, timeoutMs: 1500 });
+              gdbProcessExited = discard.exited;
+              headline = "gdb_short_halt_experiment failed during target remote attach";
+            } else {
+              attached = true;
+              steps.push(`attached pre-warmed GDB in ${phaseTimingsMs.attachMs}ms`);
+
+              // Step 5: Verify core is halted
+              const verifyStart = nowMs();
+              let haltCheck = await this.probe.verifyHaltedWithOptions({ allowReconnect: false, throttleMs: 0 });
+              if (haltCheck === false) {
+                steps.push("DHCSR.S_HALT=0 on initial check; issuing single halt fallback");
+                await this.probe.haltWithOptions({ allowReconnect: false, throttleMs: 0, timeoutMs: 1500 });
+                haltCheck = await this.probe.verifyHaltedWithOptions({ allowReconnect: false, throttleMs: 0 });
+              }
+              phaseTimingsMs.verifyHaltedMs = round3(nowMs() - verifyStart);
+              haltedVerified = haltCheck === true;
+
+              if (!haltedVerified) {
+                intendedMcuState = "unknown";
+                errors.push("Target halt state could not be confirmed (DHCSR.S_HALT != 1); aborting before monitor go");
+                steps.push("aborting before monitor go because halt verification failed");
+                const dc = await this.gdb.disconnectGracefully({ detach: this.gdb.isConnected(), timeoutMs: 2000 });
+                gdbDetached = dc.detached;
+                gdbProcessExited = dc.processExited;
+                if (!dc.detached) errors.push(dc.error || "GDB detach failed after halt-verify abort");
+                headline = "gdb_short_halt_experiment aborted: halt verification failed";
+              } else {
+                steps.push(`verified core halted in ${phaseTimingsMs.verifyHaltedMs}ms`);
+
+                // Step 6: Optional minimal core inspection ONLY when budget reserve allows
+                if (args.inspectProfile === "minimal-core") {
+                  const elapsedBeforeOptional = nowMs() - serverStartEpochMs;
+                  const remainingBudget = args.haltBudgetMs - elapsedBeforeOptional;
+                  if (remainingBudget < args.minReserveForCleanupMs) {
+                    skippedOptionalChecks.push("minimal-core");
+                    warnings.push(
+                      `Skipped optional 'minimal-core' read: remaining soft budget ${round3(remainingBudget)}ms < minReserveForCleanupMs ${args.minReserveForCleanupMs}ms`
+                    );
+                    steps.push("skipped optional minimal-core read to protect cleanup/resume budget");
+                  } else {
+                    const inspectStart = nowMs();
+                    const faultWords = await this.probe.readWordsWithOptions(0xe000ed28, 2, {
+                      allowReconnect: false,
+                      throttleMs: 0,
+                    });
+                    const regRes = await this.gdb.command("info registers pc lr xpsr", 1000, {
+                      allowReconnect: false,
+                      throttleMs: 0,
+                    });
+                    phaseTimingsMs.optionalInspectMs = round3(nowMs() - inspectStart);
+                    optionalReadSummary = {
+                      ...(regRes.success ? { regs: regRes.output } : { regs: `unavailable: ${regRes.error || "failed"}` }),
+                      ...(faultWords.success
+                        ? { faultRegs: faultWords.words.map((w) => `0x${w.toString(16).padStart(8, "0")}`).join(" ") }
+                        : { faultRegs: `unavailable: ${faultWords.error || "failed"}` }),
+                    };
+                    steps.push(`completed optional minimal-core read in ${phaseTimingsMs.optionalInspectMs}ms`);
+                  }
+                }
+
+                // Step 7: Mandatory safety cleanup (NEVER skipped even if soft budget exceeded)
+                const bpStart = nowMs();
+                const bpRes = await this.probe.clearBreakpointsWithOptions({
+                  allowReconnect: false,
+                  throttleMs: 0,
+                  timeoutMs: 1500,
+                });
+                phaseTimingsMs.clearBreakpointsMs = round3(nowMs() - bpStart);
+                breakpointsCleared = bpRes.success;
+                if (!breakpointsCleared) {
+                  errors.push(`Failed to clear GDB breakpoints: ${bpRes.error || bpRes.output || "unknown error"}`);
+                } else {
+                  steps.push(`cleared GDB breakpoints in ${phaseTimingsMs.clearBreakpointsMs}ms`);
+                }
+
+                const disarmStart = nowMs();
+                const disarmRes = await this.probe.disarmDebugState({
+                  skipHalt: true,
+                  verifyReadBack: true,
+                  fastBatch: true,
+                  allowReconnect: false,
+                  throttleMs: 0,
+                });
+                phaseTimingsMs.disarmMs = round3(nowMs() - disarmStart);
+                debugHardwareDisarmed = disarmRes.ok;
+                disarmReadOnlyWarnings = disarmRes.readOnlyWarnings ?? [];
+                disarmDemcrState = disarmRes.demcrState;
+                if (disarmReadOnlyWarnings.length > 0) {
+                  warnings.push(`Hardware disarm preserved read-only/unimplemented bits: ${disarmReadOnlyWarnings.join("; ")}`);
+                }
+                if (!debugHardwareDisarmed) {
+                  errors.push(`Hardware debug disarm failed: ${disarmRes.detail}`);
+                } else {
+                  steps.push(`disarmed FPB/DWT comparators and RMW-cleaned DEMCR with fast word readback in ${phaseTimingsMs.disarmMs}ms`);
+                }
+
+                if (!breakpointsCleared || !debugHardwareDisarmed) {
+                  intendedMcuState = "halted";
+                  steps.push("aborting monitor go because mandatory breakpoint/hardware disarm did not pass");
+                  const dc = await this.gdb.disconnectGracefully({
+                    detach: this.gdb.isConnected(),
+                    timeoutMs: 2000,
+                  });
+                  gdbDetached = dc.detached;
+                  gdbProcessExited = dc.processExited;
+                  if (!dc.detached) errors.push(dc.error || "GDB detach failed during disarm-failure abort");
+                  headline = "gdb_short_halt_experiment aborted before monitor go due to unsafe debug state cleanup";
+                } else {
+                  // Step 8: Resume target non-blocking (`monitor go`)
+                  const goStart = nowMs();
+                  goIssued = true;
+                  const goRes = await this.probe.resumeNonBlockingWithOptions({
+                    allowReconnect: false,
+                    throttleMs: 0,
+                    timeoutMs: args.goTimeoutMs,
+                  });
+                  phaseTimingsMs.goMs = round3(nowMs() - goStart);
+                  goAcknowledged = goRes.success && this.gdb.isConnected();
+                  intendedMcuState = goAcknowledged ? "running" : "unknown";
+                  if (!goAcknowledged) {
+                    errors.push(`monitor go failed or dropped GDB session: ${goRes.error || goRes.output || "unknown"}`);
+                    steps.push("monitor go failed; disconnecting without retry/reset");
+                  } else {
+                    steps.push(`monitor go acknowledged in ${phaseTimingsMs.goMs}ms`);
+                  }
+
+                  // Step 9: Detach + quit cleanly (disconnectGracefully skips quit on failed detach -> no $vKill/$k)
+                  const detachStart = nowMs();
+                  const dc = await this.gdb.disconnectGracefully({
+                    detach: goAcknowledged && this.gdb.isConnected(),
+                    timeoutMs: 2000,
+                  });
+                  phaseTimingsMs.detachMs = round3(nowMs() - detachStart);
+                  gdbDetached = dc.detached;
+                  gdbProcessExited = dc.processExited;
+                  warnings.push(...dc.warnings);
+                  if (!dc.processExited) {
+                    errors.push(dc.error || "GDB client process did not confirm exit");
+                  } else if (goAcknowledged && !dc.detached) {
+                    errors.push(dc.error || "GDB detach failed ($vKill/$k avoided)");
+                  } else {
+                    steps.push(`GDB detached=${dc.detached} exited=${dc.processExited} in ${phaseTimingsMs.detachMs}ms`);
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`Unexpected short-halt experiment exception: ${msg}`);
+        steps.push(`caught unexpected error during short-halt experiment: ${msg}`);
+      } finally {
+        // Step 10: Always stop GDB Server and wait for exit so probe is released & SEGGER log is flushed
+        if (this.gdb.isPreWarmed() || this.gdb.isConnected()) {
+          try {
+            if (this.gdb.isConnected()) {
+              const fallbackDc = await this.gdb.disconnectGracefully({ detach: false, timeoutMs: 1500 });
+              gdbProcessExited = gdbProcessExited || fallbackDc.processExited;
+            } else {
+              const discard = await this.gdb.discardPreWarmed({ sendQuit: !attached, timeoutMs: 1500 });
+              gdbProcessExited = gdbProcessExited || discard.exited;
+            }
+          } catch {
+            /* ignore cleanup error in finally */
+          }
+        } else {
+          gdbProcessExited = gdbProcessExited || (!this.gdb.isConnected() && !this.gdb.isPreWarmed());
+        }
+
+        if (serverStarted || this.probe.isGDBServerRunning()) {
+          const stopStart = nowMs();
+          const sr = await this.probe.stopGDBServerAndWait(3000);
+          phaseTimingsMs.serverStopMs = round3(nowMs() - stopStart);
+          serverStopped = sr.exited;
+          probeReleased = sr.exited;
+          if (!sr.success || !sr.exited) {
+            errors.push(`GDB server stop failed: ${sr.message}`);
+          } else {
+            steps.push(`stopped GDB server & released probe in ${phaseTimingsMs.serverStopMs}ms`);
+          }
+        }
+
+        if (serverStartEpochMs !== null) {
+          softElapsedSinceServerStartMs = round3(nowMs() - serverStartEpochMs);
+        }
+
+        // Step 11: Parse flushed SEGGER -log file (after serverStopped so all buffered lines are on disk)
+        if (serverStarted) {
+          const logDiag = this.probe.getLastGDBServerDiagnostics();
+          if (!seggerLogPath && logDiag?.seggerLogPaths?.[0]) {
+            seggerLogPath = logDiag.seggerLogPaths[0];
+          }
+          const analyzeStart = nowMs();
+          seggerLog = analyzeSeggerHaltLogFile(seggerLogPath, args.haltBudgetMs);
+          phaseTimingsMs.seggerAnalyzeMs = round3(nowMs() - analyzeStart);
+          warnings.push(...seggerLog.warnings);
+          errors.push(...seggerLog.errors);
+          steps.push(
+            `analyzed SEGGER log (${seggerLog.logPath ?? "none"}): haltDurationMs=${seggerLog.haltDurationMs ?? "null"}, withinBudget=${seggerLog.withinBudget}`
+          );
+        }
+      }
+
+      if (errors.length > 0) {
+        headline = `gdb_short_halt_experiment failed: ${errors[0]}`;
+      } else {
+        headline = `gdb_short_halt_experiment succeeded: SEGGER T_halt=${seggerLog?.haltDurationMs}ms <= haltBudgetMs=${args.haltBudgetMs}ms (finalMcuState=unknown)`;
+      }
+      return buildReply(headline);
+    });
   }
 
   /**
@@ -1464,11 +2748,12 @@ export class JLinkMcpServer {
     const hadRtt = probe.rttConnected;
     const notes: string[] = [];
 
+    this.invalidateExitHandoff();
     if (hadServer || hadClient) {
       notes.push(`Stopped the GDB session for ${label} (a probe serves one client at a time).`);
-      if (hadClient) this.gdb.disconnect();
+      if (hadClient) await this.gdb.disconnectGracefully({ detach: true });
       if (hadRtt) { this.rttClient.disconnect(); probe.rttConnected = false; }
-      if (hadServer) probe.stopGDBServer();
+      if (hadServer) await probe.stopGDBServerAndWait();
       await sleep(500);
     }
 
@@ -1542,13 +2827,21 @@ export class JLinkMcpServer {
    * worse answer to the same question.
    */
   private async ensureGdbSession(): Promise<void> {
+    this.invalidateExitHandoff();
     if (!this.probe.isGDBServerRunning()) return;
     if (this.gdb.isConnected()) return;
+    // Never silently respawn a brand-new GDB process after an abnormal crash
+    // or remote loss — doing so would silently wipe symbols, breakpoints, and
+    // PID identity and hide the failure.
+    const reason = this.gdb.getDisconnectReason();
+    if (reason === "unexpected_exit" || reason === "remote_lost" || reason === "disconnect_failed") {
+      log(`[GDB] ensureGdbSession refusing implicit respawn after ${reason}`);
+      return;
+    }
     try {
       await this.gdb.connect("localhost", this.probe.getGDBServerStatus().gdbPort);
     } catch {
-      // Best-effort. If it fails the caller still gets the JLinkExe path,
-      // which is the behaviour they had before.
+      // Best-effort for initial lazy attach before any broken session occurred.
     }
   }
 

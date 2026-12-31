@@ -63,6 +63,8 @@ survives.
 
 ## Releasing
 
+> **Fork Notice (`dbDOG/jlink-mcp`)**: This fork is distributed **source-only on GitHub** (`0.8.0-fwdbg.2`). Do **not** publish this fork to npm, MCP Registry, or VS Code Marketplace under the upstream `jlink-mcp` name. The steps below are preserved verbatim from upstream `Klievan/jlink-mcp` for reference only.
+
 The order matters, because the MCP registry verifies the npm package exists
 before it will list a version:
 

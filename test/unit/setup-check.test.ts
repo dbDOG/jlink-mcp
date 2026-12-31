@@ -19,8 +19,16 @@ describe("the installation check", () => {
   test("names the directory it looked in when the path is wrong", () => {
     const r = mk("/nope/segger").checkInstallation();
     assert.equal(r.ok, false);
-    assert.match(r.detail, /\/nope\/segger/, "must say where it looked");
+    // Normalize native path separators so the directory check holds on both Windows and POSIX.
+    assert.match(r.detail.replace(/\\/g, "/"), /\/nope\/segger/, "must say where it looked");
     assert.match(r.suggestedAction ?? "", /installDir|JLINK_INSTALL_DIR/);
+  });
+
+  test("reports missing directory cleanly for native platform paths", () => {
+    const sampleDir = process.platform === "win32" ? "C:\\nope\\segger-dir" : "/nope/segger-dir";
+    const r = mk(sampleDir).checkInstallation();
+    assert.equal(r.ok, false);
+    assert.match(r.detail.replace(/\\/g, "/"), /nope\/segger-dir/, "must include the configured directory");
   });
 
   test("points at the download when nothing is installed anywhere", () => {

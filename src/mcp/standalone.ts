@@ -8,7 +8,9 @@
  *
  *   J-Link:
  *     JLINK_DEVICE, JLINK_INSTALL_DIR, JLINK_INTERFACE, JLINK_SPEED,
- *     JLINK_SERIAL, JLINK_GDB_PORT, JLINK_RTT_PORT, JLINK_SWO_PORT
+ *     JLINK_SERIAL, JLINK_GDB_PORT, JLINK_RTT_PORT, JLINK_SWO_PORT,
+ *     JLINK_GDB_MAX_ATTEMPTS, JLINK_GDB_READY_TIMEOUT_MS,
+ *     JLINK_GDB_SEGGER_LOG, JLINK_GDB_LOG_DIR
  *     JLINK_RTT_ADDR - address of the RTT control block (your _SEGGER_RTT
  *                      symbol). Lets RTT be recovered after a target reset,
  *                      which otherwise stops collection for good.
@@ -53,6 +55,21 @@ initLogger({ appendLine(msg: string) { process.stderr.write(msg + "\n"); } } as 
 
 function env(key: string): string | undefined { return process.env[key]; }
 function envNum(key: string, def: number): number { const v = env(key); return v ? Number(v) : def; }
+function envIntStrict(key: string): number | undefined {
+  const v = env(key);
+  if (v === undefined) return undefined;
+  const trimmed = v.trim();
+  if (!/^-?\d+$/.test(trimmed)) return Number.NaN;
+  return Number(trimmed);
+}
+function envBoolStrict(key: string): boolean | undefined {
+  const v = env(key);
+  if (v === undefined) return undefined;
+  const norm = v.trim().toLowerCase();
+  if (norm === "1" || norm === "true") return true;
+  if (norm === "0" || norm === "false") return false;
+  return v as unknown as boolean;
+}
 
 function buildProbeConfig(): ProbeFactoryConfig {
   const probeType = (env("PROBE_TYPE") || "jlink") as ProbeType;
@@ -71,6 +88,10 @@ function buildProbeConfig(): ProbeFactoryConfig {
           rttTelnetPort: env("JLINK_RTT_PORT") ? Number(env("JLINK_RTT_PORT")) : undefined,
           rttControlBlockAddress: env("JLINK_RTT_ADDR") ? Number(env("JLINK_RTT_ADDR")) : undefined,
           swoTelnetPort: env("JLINK_SWO_PORT") ? Number(env("JLINK_SWO_PORT")) : undefined,
+          gdbServerMaxAttempts: envIntStrict("JLINK_GDB_MAX_ATTEMPTS"),
+          gdbServerReadyTimeoutMs: envIntStrict("JLINK_GDB_READY_TIMEOUT_MS"),
+          gdbServerLogEnabled: envBoolStrict("JLINK_GDB_SEGGER_LOG"),
+          gdbServerLogDir: env("JLINK_GDB_LOG_DIR"),
         },
       };
 

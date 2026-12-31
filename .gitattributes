@@ -4,3 +4,6 @@
 # half of what it exists to cover. Pin it against end-of-line conversion on
 # every platform.
 test/golden/jlink-mem-windows.txt -text
+# Generated Intel HEX fixtures use canonical LF line endings across platforms.
+test/hil/fixture/fixture.hex text eol=lf
+test/hil/fixture/rtt-fixture.hex text eol=lf

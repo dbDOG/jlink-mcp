@@ -4,14 +4,15 @@
   "description": "MCP server for SEGGER J-Link debug probes — LLM-driven embedded debugging with RTT, GDB server, and Trice/Pigweed support",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Klievan/jlink-mcp"
+    "url": "https://github.com/dbDOG/jlink-mcp"
   },
-  "homepage": "https://github.com/Klievan/jlink-mcp#readme",
+  "homepage": "https://github.com/dbDOG/jlink-mcp#readme",
   "bugs": {
-    "url": "https://github.com/Klievan/jlink-mcp/issues"
+    "url": "https://github.com/dbDOG/jlink-mcp/issues"
   },
-  "version": "0.8.0",
-  "publisher": "Klievan",
+  "version": "0.8.0-fwdbg.2",
+  "private": true,
+  "publisher": "dbDOG",
   "icon": "logo.png",
   "license": "MIT",
   "engines": {
@@ -284,5 +285,5 @@
     "esbuild": "^0.28.0",
     "typescript": "^6.0.2"
   },
-  "mcpName": "io.github.Klievan/jlink-mcp"
+  "mcpName": "io.github.dbDOG/jlink-mcp"
 }

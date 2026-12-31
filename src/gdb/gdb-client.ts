@@ -9,6 +9,47 @@ export interface GDBResponse {
   error?: string;
 }
 
+export type GDBExitReason =
+  | "idle"
+  | "connected"
+  | "clean_detached_exit"
+  | "forced_exit"
+  | "unexpected_exit"
+  | "remote_lost"
+  | "disconnect_failed";
+
+export interface GDBDisconnectOptions {
+  /** Whether to issue GDB `detach` before `quit` when connected (default: true). */
+  detach?: boolean;
+  /** Per-step timeout in ms for detach/quit/process reap (default: 3000). */
+  timeoutMs?: number;
+}
+
+export interface GDBDisconnectResult {
+  success: boolean;
+  detached: boolean;
+  quitSent: boolean;
+  processExited: boolean;
+  forcedKill: boolean;
+  exitReason: GDBExitReason;
+  warnings: string[];
+  error?: string;
+}
+
+export interface GDBCommandOptions {
+  /** Allow auto-reconnect using lastConnectParams when currently disconnected (default: true). */
+  allowReconnect?: boolean;
+  /** Override inter-command throttle in ms (default: client commandThrottleMs). */
+  throttleMs?: number;
+}
+
+function isChildExited(proc: ChildProcess): boolean {
+  return (
+    (proc.exitCode !== null && proc.exitCode !== undefined) ||
+    (proc.signalCode !== null && proc.signalCode !== undefined)
+  );
+}
+
 /**
  * Persistent GDB client that connects to a running GDB server.
  * Maintains a long-lived arm-none-eabi-gdb process and sends commands
@@ -43,8 +84,29 @@ export class GDBClient {
     /** Run commands resolve on `*stopped`, not on `^running`. */
     waitForStop: boolean;
     sawResult: boolean;
+    sawStopAfterSend: boolean;
+    runEpochAtSend: number;
   } | null = null;
+  /**
+   * Out-of-band MI `-exec-interrupt` tracker so interrupting a running target
+   * never enters `this.queue` and never clobbers an in-flight run command's
+   * `this.pending` slot.
+   */
+  private pendingInterrupt: {
+    token: number;
+    acked: boolean;
+    error?: string;
+  } | null = null;
+  private interruptInFlight: Promise<GDBResponse> | null = null;
   private tokenCounter = 0;
+  private sessionEpoch = 0;
+  private runEpoch = 0;
+  private lastStopEpoch = 0;
+  private miAsyncEnabled = false;
+  private disconnecting = false;
+  private lineRemainder = "";
+  private readonly stateListeners = new Set<() => void>();
+  private readonly platform: NodeJS.Platform;
   /**
    * Serializes `command()` calls.
    *
@@ -139,9 +201,34 @@ export class GDBClient {
   /** Minimum delay between commands to avoid overwhelming slow adapters */
   private lastCommandTime = 0;
   private commandThrottleMs = 50;
+  private disconnectReason: GDBExitReason = "idle";
+  private intentionalDisconnect = false;
+  private readonly spawnFn: typeof spawn;
 
-  constructor(gdbPath: string = "arm-none-eabi-gdb") {
+  constructor(
+    gdbPath: string = "arm-none-eabi-gdb",
+    spawnFn: typeof spawn = spawn,
+    platform: NodeJS.Platform = process.platform
+  ) {
     this.gdbPath = gdbPath;
+    this.spawnFn = spawnFn;
+    this.platform = platform;
+  }
+
+  private notifyStateListeners(): void {
+    for (const listener of [...this.stateListeners]) {
+      try {
+        listener();
+      } catch {
+        /* ignore listener errors */
+      }
+    }
+  }
+
+  private clearSessionTransportState(): void {
+    this.lineRemainder = "";
+    this.pendingInterrupt = null;
+    this.miAsyncEnabled = false;
   }
 
   /**
@@ -158,6 +245,7 @@ export class GDBClient {
     /Remote (failure|communication) reply/i,
     /Remote communication error/i,
     /Remote replied unexpectedly/i,
+    /Exception condition detected on fd \d+/i,
     /monitor command not supported by this target/i,
     /program has no registers now/i,
     /No target selected/i,
@@ -167,6 +255,247 @@ export class GDBClient {
     // perfectly healthy session and reconnected for no reason.
     /Cannot execute this command without a live selected thread/i,
   ];
+
+  /**
+   * True when GDB has been spawned and reached `(gdb)` prompt (`preWarm`),
+   * but has not attached to a remote target yet.
+   */
+  isPreWarmed(): boolean {
+    return !!this.proc && !this.connected && !isChildExited(this.proc);
+  }
+
+  /**
+   * Pre-launch `arm-none-eabi-gdb --interpreter=mi2` and wait for its initial
+   * `(gdb)` prompt without connecting to any GDB server or touching hardware.
+   */
+  async preWarm(elfFile?: string): Promise<GDBResponse> {
+    if (this.connected && this.proc) {
+      return { success: true, output: "GDB already connected" };
+    }
+    if (this.proc) {
+      await this.discardPreWarmed({ timeoutMs: 1000, sendQuit: !this.connected });
+    }
+
+    const args = ["--interpreter=mi2", "--quiet", "--nx"];
+    if (elfFile) args.push(elfFile);
+
+    log(`[GDB] Starting: ${this.gdbPath} ${args.join(" ")}`);
+    this.intentionalDisconnect = false;
+    this.disconnecting = false;
+    this.disconnectReason = "idle";
+    this.sessionEpoch++;
+    this.runEpoch = 0;
+    this.lastStopEpoch = 0;
+    this.clearSessionTransportState();
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let readyTimer: NodeJS.Timeout | null = null;
+      const settle = (res: GDBResponse) => {
+        if (settled) return;
+        settled = true;
+        if (readyTimer) clearTimeout(readyTimer);
+        resolve(res);
+      };
+
+      const proc = this.spawnFn(this.gdbPath, args, {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      this.proc = proc;
+
+      this.outputBuffer = "";
+      this.stopEvent = null;
+      this.targetRunning = false;
+      this.resumeAfterHostCommand = false;
+
+      proc.stdout?.on("data", (data: Buffer) => {
+        if (this.proc !== proc) return;
+        this.handleOutput(data.toString());
+        if (!settled && this.outputBuffer.includes("(gdb)")) {
+          this.outputBuffer = "";
+          settle({ success: true, output: "GDB pre-warmed" });
+        }
+      });
+
+      proc.stderr?.on("data", (data: Buffer) => {
+        if (this.proc !== proc) return;
+        const text = data.toString();
+        log(`[GDB stderr] ${text.trim()}`);
+      });
+
+      proc.on("error", (err) => {
+        logError("GDB process error", err);
+        if (this.proc === proc) {
+          this.connected = false;
+          this.proc = null;
+          this.targetRunning = false;
+          this.lastConnectParams = null;
+          this.clearSessionTransportState();
+          if (!this.intentionalDisconnect && this.disconnectReason === "connected") {
+            this.disconnectReason = "unexpected_exit";
+          }
+          this.settlePending();
+          this.notifyStateListeners();
+        }
+        settle({ success: false, output: "", error: `Failed to start GDB: ${err.message}. Is ${this.gdbPath} installed?` });
+      });
+
+      proc.on("exit", (code) => {
+        log(`[GDB] Process exited with code ${code}`);
+        if (this.proc === proc) {
+          this.connected = false;
+          this.proc = null;
+          this.targetRunning = false;
+          this.lastConnectParams = null;
+          this.clearSessionTransportState();
+          if (!this.intentionalDisconnect && this.disconnectReason === "connected") {
+            this.disconnectReason = "unexpected_exit";
+          }
+          this.settlePending();
+          this.notifyStateListeners();
+        }
+        if (!settled) {
+          settle({
+            success: false,
+            output: this.outputBuffer,
+            error: `GDB exited before startup prompt (code ${code ?? "null"})`,
+          });
+        }
+      });
+
+      if (this.outputBuffer.includes("(gdb)")) {
+        this.outputBuffer = "";
+        settle({ success: true, output: "GDB pre-warmed" });
+        return;
+      }
+
+      readyTimer = setTimeout(() => {
+        if (!settled && this.proc === proc) {
+          settle({
+            success: false,
+            output: this.outputBuffer,
+            error: `GDB did not start within timeout. Output: ${this.outputBuffer.slice(0, 200)}`,
+          });
+        }
+      }, 8000);
+      if (typeof readyTimer.unref === "function") readyTimer.unref();
+    });
+  }
+
+  /**
+   * Attach an already pre-warmed GDB process to a running GDB server.
+   * Enables `set mi-async on` BEFORE `target remote` so GNU GDB keeps stdin
+   * responsive for `-exec-interrupt` during remote execution (critical on
+   * Windows where `ChildProcess.kill("SIGINT")` terminates GDB).
+   */
+  async attachRemote(
+    host: string = "localhost",
+    port: number = 2331,
+    elfFile?: string,
+    timeoutMs: number = 15000
+  ): Promise<GDBResponse> {
+    const proc = this.proc;
+    if (!proc || isChildExited(proc)) {
+      return { success: false, output: "", error: "GDB process is not running; preWarm/connect required" };
+    }
+    if (this.connected) {
+      return { success: true, output: "GDB already connected" };
+    }
+
+    // Must enable mi-async BEFORE `target remote` — enabling it after attach
+    // leaves remote execution synchronous on Windows arm-none-eabi-gdb.
+    this.outputBuffer = "";
+    const miAsyncResult = await this.sendCommand("set mi-async on", Math.min(timeoutMs, 5000)).catch(() => "");
+    if (this.proc !== proc || isChildExited(proc)) {
+      return {
+        success: false,
+        output: this.cleanMI(miAsyncResult),
+        error: "GDB process exited while enabling mi-async",
+      };
+    }
+    this.miAsyncEnabled = !miAsyncResult.includes("^error") && /\^done\b/.test(miAsyncResult);
+    if (!this.miAsyncEnabled) {
+      log(`[GDB] Warning: 'set mi-async on' did not confirm ^done (${this.cleanMI(miAsyncResult) || "empty"}); async interrupt will be unavailable`);
+    }
+
+    this.outputBuffer = "";
+    const connectResult = await this.sendCommand(`target remote ${host}:${port}`, timeoutMs);
+    if (this.proc !== proc || isChildExited(proc)) {
+      return {
+        success: false,
+        output: this.cleanMI(connectResult),
+        error: "GDB process exited while attaching to GDB server",
+      };
+    }
+
+    if (
+      !connectResult.includes("^error") &&
+      (connectResult.includes("Remote debugging") || connectResult.includes("connected") || connectResult.includes("stopped"))
+    ) {
+      this.connected = true;
+      this.disconnectReason = "connected";
+      this.lastConnectParams = { host, port, elfFile };
+      this.targetRunning = false;
+      this.stopEvent = null;
+      return {
+        success: true,
+        output: `Connected to GDB server at ${host}:${port}\n${this.cleanMI(connectResult)}`,
+      };
+    }
+
+    return {
+      success: false,
+      output: this.cleanMI(connectResult),
+      error: "Failed to connect to GDB server",
+    };
+  }
+
+  /**
+   * Terminate and reap a pre-warmed (unattached or half-attached) GDB process.
+   * Set `sendQuit: false` whenever `target remote` was attempted to avoid `$vKill`/`$k`.
+   */
+  async discardPreWarmed(options?: { timeoutMs?: number; sendQuit?: boolean }): Promise<{
+    exited: boolean;
+    forcedKill: boolean;
+  }> {
+    const proc = this.proc;
+    const timeoutMs = options?.timeoutMs ?? 1500;
+    const sendQuit = options?.sendQuit ?? true;
+
+    this.intentionalDisconnect = true;
+    this.lastConnectParams = null;
+    this.proc = null;
+    this.connected = false;
+    this.outputBuffer = "";
+    this.pending = null;
+    this.stopEvent = null;
+    this.targetRunning = false;
+    this.resumeAfterHostCommand = false;
+    this.clearSessionTransportState();
+    this.notifyStateListeners();
+
+    if (!proc || isChildExited(proc)) {
+      this.disconnectReason = "idle";
+      return { exited: true, forcedKill: false };
+    }
+
+    if (sendQuit) {
+      try {
+        proc.stdin?.write("quit\n");
+      } catch {
+        /* ignore */
+      }
+      const quitExited = await this.waitForProcessExit(proc, Math.min(500, timeoutMs));
+      if (quitExited) {
+        this.disconnectReason = "idle";
+        return { exited: true, forcedKill: false };
+      }
+    }
+
+    const reaped = await this.reapChildProcess(proc, timeoutMs);
+    this.disconnectReason = "idle";
+    return reaped;
+  }
 
   /**
    * Start GDB and connect to a remote target (GDB server).
@@ -185,75 +514,12 @@ export class GDBClient {
       return { success: true, output: "GDB already connected" };
     }
 
-    const args = ["--interpreter=mi2", "--quiet", "--nx"];
-    if (elfFile) args.push(elfFile);
+    const warm = await this.preWarm(elfFile);
+    if (!warm.success) {
+      return warm;
+    }
 
-    log(`[GDB] Starting: ${this.gdbPath} ${args.join(" ")}`);
-
-    return new Promise((resolve) => {
-      this.proc = spawn(this.gdbPath, args, {
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-
-      this.outputBuffer = "";
-      this.stopEvent = null;
-
-      this.proc.stdout?.on("data", (data: Buffer) => {
-        this.handleOutput(data.toString());
-      });
-
-      this.proc.stderr?.on("data", (data: Buffer) => {
-        const text = data.toString();
-        log(`[GDB stderr] ${text.trim()}`);
-      });
-
-      this.proc.on("error", (err) => {
-        logError("GDB process error", err);
-        this.connected = false;
-        resolve({ success: false, output: "", error: `Failed to start GDB: ${err.message}. Is ${this.gdbPath} installed?` });
-      });
-
-      this.proc.on("exit", (code) => {
-        log(`[GDB] Process exited with code ${code}`);
-        this.connected = false;
-        this.proc = null;
-      });
-
-      // Wait for GDB to be ready, then connect to remote target
-      const waitForReady = () => {
-        const checkInterval = setInterval(() => {
-          if (this.outputBuffer.includes("(gdb)")) {
-            clearInterval(checkInterval);
-            this.outputBuffer = "";
-            // Now send the connect command
-            this.sendCommand(`target remote ${host}:${port}`, 15000).then(async (connectResult) => {
-              if (connectResult.includes("Remote debugging") || connectResult.includes("connected") || connectResult.includes("stopped")) {
-                this.connected = true;
-                this.lastConnectParams = { host, port, elfFile };
-                // Asynchronous MI lets GDB accept commands while the target
-                // runs, and lets `interrupt` actually stop it. Without this,
-                // querying a running target blocks until our timeout and the
-                // caller gets an empty response — which reads as a healthy
-                // but silent target rather than as a state mismatch.
-                await this.sendCommand("set mi-async on", 5000).catch(() => "");
-                resolve({ success: true, output: `Connected to GDB server at ${host}:${port}\n${this.cleanMI(connectResult)}` });
-              } else {
-                resolve({ success: false, output: this.cleanMI(connectResult), error: "Failed to connect to GDB server" });
-              }
-            });
-          }
-        }, 100);
-
-        // Timeout waiting for GDB startup
-        setTimeout(() => {
-          clearInterval(checkInterval);
-          if (!this.connected) {
-            resolve({ success: false, output: this.outputBuffer, error: `GDB did not start within timeout. Output: ${this.outputBuffer.slice(0, 200)}` });
-          }
-        }, 8000);
-      };
-      waitForReady();
-    });
+    return this.attachRemote(host, port, elfFile, 15000);
   }
 
   /**
@@ -263,21 +529,29 @@ export class GDBClient {
    * this will wait up to `timeout` ms for the target to stop.
    * If the target doesn't stop in time, returns with a "target running" message.
    */
-  async command(cmd: string, timeout: number = 15000): Promise<GDBResponse> {
+  async command(cmd: string, timeout: number = 15000, options?: GDBCommandOptions): Promise<GDBResponse> {
     // Queue rather than run concurrently. Settled either way so one failure
     // does not poison every later command.
     const run = this.queue.then(
-      () => this.commandUnqueued(cmd, timeout),
-      () => this.commandUnqueued(cmd, timeout)
+      () => this.commandUnqueued(cmd, timeout, options),
+      () => this.commandUnqueued(cmd, timeout, options)
     );
     this.queue = run.then(() => undefined, () => undefined);
     return run;
   }
 
-  private async commandUnqueued(cmd: string, timeout: number): Promise<GDBResponse> {
-    // Auto-reconnect if connection dropped
-    if ((!this.proc || !this.connected) && this.lastConnectParams) {
-      log("[GDB] Connection lost, attempting auto-reconnect...");
+  private async commandUnqueued(cmd: string, timeout: number, options?: GDBCommandOptions): Promise<GDBResponse> {
+    // Critical safety invariant: never auto-reconnect by default, and NEVER
+    // silently spawn a second GDB process after unexpected exit or remote loss
+    // (which would wipe loaded symbols, breakpoints, and PID identity).
+    const abnormalDisconnect =
+      this.disconnectReason === "unexpected_exit" ||
+      this.disconnectReason === "remote_lost" ||
+      this.disconnectReason === "forced_exit" ||
+      this.disconnectReason === "disconnect_failed";
+    const allowReconnect = options?.allowReconnect ?? false;
+    if ((!this.proc || !this.connected) && this.lastConnectParams && allowReconnect && !abnormalDisconnect) {
+      log("[GDB] Explicitly allowed reconnect requested...");
       const reconnect = await this.connect(
         this.lastConnectParams.host,
         this.lastConnectParams.port,
@@ -286,22 +560,17 @@ export class GDBClient {
       if (!reconnect.success) {
         return { success: false, output: "", error: `GDB disconnected and reconnect failed: ${reconnect.error}. Use gdb_connect to reconnect.` };
       }
-      log("[GDB] Auto-reconnect succeeded");
+      log("[GDB] Explicit reconnect succeeded");
     }
 
-    if (!this.proc || !this.connected) {
-      return { success: false, output: "", error: "GDB not connected. Use gdb_connect first." };
+    if (!this.proc || !this.connected || isChildExited(this.proc)) {
+      const reasonSuffix = this.disconnectReason !== "idle" ? ` (reason: ${this.disconnectReason}; target state: unknown)` : "";
+      return { success: false, output: "", error: `GDB not connected${reasonSuffix}. Use gdb_connect first.` };
     }
 
-    // Refuse rather than hang. GDB will not read this command until the
-    // target stops, so waiting on it buys nothing but a timeout — and a
-    // timeout returns empty output, which reads like a healthy quiet target
-    // rather than "you need to halt first".
+    // Refuse rather than hang while target is executing (except host-side symbol
+    // queries which safely pause and restore).
     if (this.targetRunning && !(await this.pauseFor(cmd))) {
-      // Log the refusal. A command that never reaches GDB is also never
-      // logged by sendCommand, so a whole refused sequence leaves no trace at
-      // all — which cost a hardware round: a reset path appeared not to run
-      // when it had run and been refused silently.
       log(`[GDB] > (refused, target running) ${cmd}`);
       return {
         success: false,
@@ -310,56 +579,104 @@ export class GDBClient {
       };
     }
 
-    // Throttle rapid commands to avoid overwhelming slow adapters (e.g., ST-Link V2.1)
+    // Throttle rapid commands to avoid overwhelming slow adapters unless caller overrides
+    const throttleMs = options?.throttleMs ?? this.commandThrottleMs;
     const now = Date.now();
     const elapsed = now - this.lastCommandTime;
-    if (elapsed < this.commandThrottleMs) {
-      await new Promise((r) => setTimeout(r, this.commandThrottleMs - elapsed));
+    if (throttleMs > 0 && elapsed < throttleMs) {
+      await new Promise((r) => setTimeout(r, throttleMs - elapsed));
     }
     this.lastCommandTime = Date.now();
 
-    // Detect if this is a "run" command that will make the target execute
-    const isRunCommand = /^(continue|c|step|s|stepi|si|next|n|nexti|ni|finish|until|advance|run|r)\b/i.test(cmd.trim());
-
-    // NOTE on `interrupt`: in mi2 without async-exec the CLI `interrupt`
-    // and MI `-exec-interrupt` are both effectively no-ops (`-exec-interrupt`
-    // requires async mode). Callers who need to stop a running target
-    // through this MCP should use the `halt` tool or send
-    // `monitor halt` — both go through the JLinkGDBServer monitor
-    // command channel, which bypasses GDB's execution state machine.
-    // Enabling `mi-async` at connect time to make interrupt work
-    // natively is deferred to a follow-up (it interacts with the
-    // response-detection state machine and needs care).
-    this.stopEvent = null;
-    const rawOutput = await this.sendCommand(cmd, isRunCommand ? timeout : 10000, isRunCommand);
-    logRaw("gdb", cmd, rawOutput);
-    const output = this.cleanMI(rawOutput);
-
-    // Watch for signals that the remote died mid-session. GDB itself is
-    // still up (so `proc.on("exit")` didn't fire) but the socket to
-    // JLinkGDBServer is gone. Flip `connected` so the next call takes
-    // the auto-reconnect path instead of returning stale errors.
-    if (GDBClient.REMOTE_LOSS_PATTERNS.some((p) => p.test(rawOutput))) {
-      log(`[GDB] Remote loss detected in response to \`${cmd}\` — invalidating connection`);
-      this.connected = false;
+    const procRef = this.proc;
+    const startSessionEpoch = this.sessionEpoch;
+    if (!procRef || !this.connected || isChildExited(procRef)) {
+      return {
+        success: false,
+        output: "",
+        error: `GDB disconnected before sending \`${cmd}\` (reason: ${this.disconnectReason}; target state: unknown)`,
+      };
     }
 
-    // For run commands, check if we got a stop event
+    const trimmed = cmd.trim();
+    const isRunCommand = /^(?:-exec-(?:continue|step|next|step-instruction|next-instruction|finish|until)|(?:continue|c|step|s|stepi|si|next|n|nexti|ni|finish|until|advance|run|r))\b/i.test(trimmed);
+    // In mi-async mode, dispatch bare continue/c via MI `-exec-continue` so
+    // GDB stays non-blocking on stdin and honors `-exec-interrupt` cleanly.
+    const wireCmd = this.miAsyncEnabled && /^(?:continue|c)$/i.test(trimmed)
+      ? "-exec-continue"
+      : cmd;
+
+    let cmdRunEpoch = this.runEpoch;
     if (isRunCommand) {
-      if (this.stopEvent) {
+      this.runEpoch++;
+      cmdRunEpoch = this.runEpoch;
+      this.stopEvent = null;
+      this.lastStopEpoch = 0;
+    }
+
+    const rawOutput = await this.sendCommand(wireCmd, isRunCommand ? timeout : 10000, isRunCommand, cmdRunEpoch);
+    logRaw("gdb", wireCmd, rawOutput);
+    const output = this.cleanMI(rawOutput);
+
+    // Watch for signals that the remote died mid-session.
+    if (GDBClient.REMOTE_LOSS_PATTERNS.some((p) => p.test(rawOutput))) {
+      log(`[GDB] Remote loss detected in response to \`${wireCmd}\` — invalidating connection`);
+      this.connected = false;
+      this.targetRunning = false;
+      this.lastConnectParams = null;
+      if (!this.intentionalDisconnect) {
+        this.disconnectReason = "remote_lost";
+      }
+      this.notifyStateListeners();
+      return {
+        success: false,
+        output,
+        error: `Remote connection lost during \`${cmd}\` (reason: ${this.disconnectReason}; target state: unknown)`,
+      };
+    }
+
+    // If the GDB process died or session changed while this command was in flight,
+    // fail explicitly instead of misinterpreting partial output as success.
+    if (this.proc !== procRef || !this.connected || isChildExited(procRef) || this.sessionEpoch !== startSessionEpoch) {
+      return {
+        success: false,
+        output,
+        error: `GDB exited or disconnected while executing \`${cmd}\` (reason: ${this.disconnectReason}; target state: unknown)`,
+      };
+    }
+
+    // For run commands, distinguish real *stopped for THIS run epoch vs still running vs error.
+    if (isRunCommand) {
+      if (this.stopEvent && this.lastStopEpoch === cmdRunEpoch && !this.targetRunning) {
+        const reason = this.stopEvent;
+        this.stopEvent = null;
         return {
           success: true,
           output,
-          stopReason: this.stopEvent,
+          stopReason: reason,
         };
       }
-      // Check if target is still running (we timed out waiting)
-      if (rawOutput.includes("^running") && !rawOutput.includes("*stopped")) {
-        this.targetRunning = true;
+      if (rawOutput.includes("^error")) {
+        this.targetRunning = false;
+        const errorMatch = rawOutput.match(/\^error,msg="([^"]*)"/);
+        return {
+          success: false,
+          output,
+          error: errorMatch ? errorMatch[1] : `Run command \`${cmd}\` failed`,
+        };
+      }
+      if ((rawOutput.includes("^running") || rawOutput.includes("*running")) && this.targetRunning) {
         return {
           success: true,
           output: `Target is running. Use gdb_wait to poll for stop events.\nLast output: ${output}`,
           stopReason: "running",
+        };
+      }
+      if (rawOutput.trim() === "") {
+        return {
+          success: false,
+          output: "",
+          error: `GDB did not answer run command \`${cmd}\` within timeout (target state: unknown)`,
         };
       }
     }
@@ -367,24 +684,17 @@ export class GDBClient {
     // Put the target back if we stopped it purely to ask GDB a question.
     if (this.resumeAfterHostCommand) {
       this.resumeAfterHostCommand = false;
-      await this.commandUnqueued("continue", 500);
+      await this.commandUnqueued("continue", 500, { allowReconnect: false });
     }
 
-    // A command that never came back is not a success.
-    //
-    // Completion is a result record carrying our token, so its absence means
-    // GDB never answered — and an empty rawOutput contains no "^error"
-    // either, so this read as success with no output. That is how a `file`
-    // that sat through two ten-second timeouts reported "Symbols loaded:"
-    // with nothing after the colon, and how a wrong fix passed its own test.
     if (rawOutput.trim() === "") {
       return {
         success: false,
         output: "",
         error: `GDB did not answer \`${cmd}\` within the timeout. ` +
           (this.targetRunning
-            ? "The target is running, and a synchronous remote leaves GDB not reading stdin at all — halt first."
-            : "The connection may be wedged; try gdb_disconnect then gdb_connect."),
+            ? "The target is running — halt first."
+            : "The connection may be wedged; inspect status or reconnect explicitly via gdb_connect."),
       };
     }
 
@@ -395,43 +705,104 @@ export class GDBClient {
       success,
       output,
       error: errorMatch ? errorMatch[1] : undefined,
-      stopReason: this.stopEvent || undefined,
+      stopReason: this.stopEvent && this.lastStopEpoch === cmdRunEpoch ? this.stopEvent : undefined,
     };
   }
 
   /**
-   * Wait for the target to stop (after a continue/step that timed out).
-   * Call this to poll after gdb_command returned "target running".
+   * Wait for the target to stop (after a continue/step that returned "running").
+   *
+   * Continuously verifies GDB process liveness, session identity, and remote
+   * link health. Exits immediately with `success: false` if GDB dies or the
+   * remote disconnects, strictly distinguishing genuine running timeout from
+   * session failure.
    */
   async wait(timeout: number = 30000): Promise<GDBResponse> {
-    if (!this.proc || !this.connected) {
-      return { success: false, output: "", error: "GDB not connected" };
+    const proc = this.proc;
+    const startEpoch = this.sessionEpoch;
+    if (!proc || !this.connected || isChildExited(proc)) {
+      return {
+        success: false,
+        output: "",
+        error: `GDB not connected (reason: ${this.disconnectReason}; target state: unknown)`,
+      };
     }
 
-    // Check if we already have a pending stop
-    if (this.stopEvent) {
+    // Already stopped with a buffered stop event from the current session
+    if (!this.targetRunning && this.stopEvent) {
       const reason = this.stopEvent;
       this.stopEvent = null;
       return { success: true, output: `Target stopped: ${reason}`, stopReason: reason };
     }
+    if (!this.targetRunning) {
+      return { success: true, output: "Target already stopped", stopReason: "stopped" };
+    }
 
-    // Wait for a stop event
     return new Promise((resolve) => {
-      const startTime = Date.now();
-      const check = () => {
-        if (this.stopEvent) {
-          const reason = this.stopEvent;
-          this.stopEvent = null;
-          resolve({ success: true, output: `Target stopped: ${reason}`, stopReason: reason });
-          return;
-        }
-        if (Date.now() - startTime > timeout) {
-          resolve({ success: true, output: "Target still running (timeout)", stopReason: "running" });
-          return;
-        }
-        setTimeout(check, 100);
+      let settled = false;
+      let timeoutTimer: NodeJS.Timeout | null = null;
+      let livenessInterval: NodeJS.Timeout | null = null;
+
+      const finish = (res: GDBResponse) => {
+        if (settled) return;
+        settled = true;
+        this.stateListeners.delete(checkState);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (livenessInterval) clearInterval(livenessInterval);
+        resolve(res);
       };
-      check();
+
+      const checkState = () => {
+        if (this.disconnecting) {
+          finish({
+            success: false,
+            output: "",
+            error: "GDB disconnect initiated while waiting for target stop (target state: unknown)",
+          });
+          return;
+        }
+        if (this.proc !== proc || !this.connected || isChildExited(proc) || this.sessionEpoch !== startEpoch) {
+          finish({
+            success: false,
+            output: "",
+            error: `GDB exited or disconnected while waiting for target stop (reason: ${this.disconnectReason}; target state: unknown)`,
+          });
+          return;
+        }
+        if (!this.targetRunning) {
+          const reason = this.stopEvent || "stopped";
+          this.stopEvent = null;
+          finish({ success: true, output: `Target stopped: ${reason}`, stopReason: reason });
+        }
+      };
+
+      this.stateListeners.add(checkState);
+
+      // Periodic liveness check in case OS process exit races before event loop delivers 'exit'
+      livenessInterval = setInterval(checkState, 100);
+      if (typeof livenessInterval.unref === "function") livenessInterval.unref();
+
+      timeoutTimer = setTimeout(() => {
+        if (this.proc !== proc || !this.connected || isChildExited(proc) || this.sessionEpoch !== startEpoch) {
+          finish({
+            success: false,
+            output: "",
+            error: `GDB exited or disconnected while waiting for target stop (reason: ${this.disconnectReason}; target state: unknown)`,
+          });
+          return;
+        }
+        if (!this.targetRunning) {
+          const reason = this.stopEvent || "stopped";
+          this.stopEvent = null;
+          finish({ success: true, output: `Target stopped: ${reason}`, stopReason: reason });
+          return;
+        }
+        finish({ success: true, output: "Target still running (timeout)", stopReason: "running" });
+      }, Math.max(0, timeout));
+      if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+
+      // Re-check immediately in case state changed before registration
+      checkState();
     });
   }
 
@@ -461,64 +832,464 @@ export class GDBClient {
   }
 
   /**
-   * Stop a running target.
+   * Stop a running target without killing GDB or creating a second session.
    *
-   * Sends SIGINT to the GDB process rather than a command on stdin. With a
-   * synchronous remote — which is what the J-Link GDB Server gives us — GDB
-   * blocks in its resume loop while the target executes and does not read
-   * stdin, so `interrupt` and `monitor halt` typed as commands are never seen.
-   * SIGINT is the only channel GDB is still listening on, and it forwards the
-   * interrupt to the remote.
+   * Primary cross-platform path (when `mi-async` was enabled prior to `target remote`):
+   * sends MI `<token>-exec-interrupt` directly on stdin (out-of-band from `this.queue`,
+   * preserving any in-flight `continue` slot) and waits for a real `*stopped` event.
+   * Never treats `^done` of `-exec-interrupt` alone as target stopped.
+   *
+   * Fallback when `mi-async` is unavailable:
+   * - Windows (`win32`): refuses `proc.kill("SIGINT")` because libuv calls
+   *   `TerminateProcess` on Windows, destroying GDB and dropping the TCP link.
+   * - POSIX (`linux`/`darwin`): uses `proc.kill("SIGINT")` while waiting for `*stopped`.
    */
   async interrupt(timeout: number = 5000): Promise<GDBResponse> {
-    if (!this.proc || !this.connected) {
-      return { success: false, output: "", error: "GDB not connected" };
+    if (this.interruptInFlight) {
+      return this.interruptInFlight;
+    }
+    const run = this.interruptUnserialized(timeout).finally(() => {
+      if (this.interruptInFlight === run) {
+        this.interruptInFlight = null;
+      }
+    });
+    this.interruptInFlight = run;
+    return run;
+  }
+
+  private async interruptUnserialized(timeout: number): Promise<GDBResponse> {
+    const proc = this.proc;
+    const startEpoch = this.sessionEpoch;
+    if (this.disconnecting) {
+      return { success: false, output: "", error: "GDB disconnect in progress (target state: unknown)" };
+    }
+    if (!proc || !this.connected || isChildExited(proc)) {
+      return {
+        success: false,
+        output: "",
+        error: `GDB not connected (reason: ${this.disconnectReason}; target state: unknown)`,
+      };
     }
     if (!this.targetRunning) {
       return { success: true, output: "Target already stopped" };
     }
 
-    this.stopEvent = null;
-    log("[GDB] Interrupting target with SIGINT");
-    try {
-      this.proc.kill("SIGINT");
-    } catch (e: any) {
-      return { success: false, output: "", error: `Failed to signal GDB: ${e.message}` };
+    let intrToken: number | null = null;
+    if (this.miAsyncEnabled) {
+      if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writable === false) {
+        return {
+          success: false,
+          output: "",
+          error: "GDB stdin is not writable; cannot issue -exec-interrupt (target state: unknown)",
+        };
+      }
+      intrToken = ++this.tokenCounter;
+      this.pendingInterrupt = { token: intrToken, acked: false };
+      log(`[GDB] Interrupting target via MI ${intrToken}-exec-interrupt`);
+      try {
+        proc.stdin.write(`${intrToken}-exec-interrupt\n`);
+      } catch (e: any) {
+        this.pendingInterrupt = null;
+        return {
+          success: false,
+          output: "",
+          error: `Failed to send -exec-interrupt to GDB: ${e?.message ?? String(e)} (target state: unknown)`,
+        };
+      }
+    } else if (this.platform === "win32") {
+      return {
+        success: false,
+        output: "",
+        error:
+          "Cannot interrupt running target on Windows: GDB mi-async mode is not active, and SIGINT terminates GDB on Windows (target state: unknown)",
+      };
+    } else {
+      log("[GDB] mi-async unavailable on POSIX; interrupting target with SIGINT");
+      try {
+        proc.kill("SIGINT");
+      } catch (e: any) {
+        return {
+          success: false,
+          output: "",
+          error: `Failed to signal GDB: ${e?.message ?? String(e)} (target state: unknown)`,
+        };
+      }
     }
 
-    const started = Date.now();
-    while (Date.now() - started < timeout) {
-      if (!this.targetRunning) {
-        const reason = this.stopEvent || "interrupted";
-        this.stopEvent = null;
-        return { success: true, output: `Target stopped: ${reason}`, stopReason: reason };
-      }
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    return { success: false, output: "", error: "Target did not stop within timeout after SIGINT" };
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+      let livenessInterval: NodeJS.Timeout | null = null;
+
+      const finish = (res: GDBResponse) => {
+        if (settled) return;
+        settled = true;
+        this.stateListeners.delete(checkState);
+        if (timer) clearTimeout(timer);
+        if (livenessInterval) clearInterval(livenessInterval);
+        if (intrToken !== null && this.pendingInterrupt?.token === intrToken) {
+          this.pendingInterrupt = null;
+        }
+        resolve(res);
+      };
+
+      const checkState = () => {
+        if (this.disconnecting) {
+          finish({
+            success: false,
+            output: "",
+            error: "GDB disconnect initiated during interrupt (target state: unknown)",
+          });
+          return;
+        }
+        if (this.proc !== proc || !this.connected || isChildExited(proc) || this.sessionEpoch !== startEpoch) {
+          finish({
+            success: false,
+            output: "",
+            error: `GDB exited or disconnected while waiting for interrupt halt (reason: ${this.disconnectReason}; target state: unknown)`,
+          });
+          return;
+        }
+        // Only a real *stopped transition (targetRunning === false) counts as halted.
+        // Never treat `-exec-interrupt`'s `^done` result record alone as halted!
+        if (!this.targetRunning) {
+          const reason = this.stopEvent || "interrupted";
+          this.stopEvent = null;
+          finish({ success: true, output: `Target stopped: ${reason}`, stopReason: reason });
+          return;
+        }
+        if (intrToken !== null && this.pendingInterrupt?.token === intrToken && this.pendingInterrupt.error) {
+          const errMsg = this.pendingInterrupt.error;
+          finish({
+            success: false,
+            output: "",
+            error: `GDB rejected -exec-interrupt: ${errMsg} (target state: unknown)`,
+          });
+        }
+      };
+
+      this.stateListeners.add(checkState);
+      livenessInterval = setInterval(checkState, 50);
+      if (typeof livenessInterval.unref === "function") livenessInterval.unref();
+
+      timer = setTimeout(() => {
+        if (this.proc !== proc || !this.connected || isChildExited(proc) || this.sessionEpoch !== startEpoch) {
+          finish({
+            success: false,
+            output: "",
+            error: `GDB exited or disconnected while waiting for interrupt halt (reason: ${this.disconnectReason}; target state: unknown)`,
+          });
+          return;
+        }
+        if (!this.targetRunning) {
+          const reason = this.stopEvent || "interrupted";
+          this.stopEvent = null;
+          finish({ success: true, output: `Target stopped: ${reason}`, stopReason: reason });
+          return;
+        }
+        const channel = intrToken !== null ? "-exec-interrupt" : "SIGINT";
+        finish({
+          success: false,
+          output: "",
+          error: `Target did not stop within ${timeout}ms after ${channel} (target state: unknown)`,
+        });
+      }, Math.max(0, timeout));
+      if (typeof timer.unref === "function") timer.unref();
+
+      checkState();
+    });
   }
 
   /** Check if connected */
   isConnected(): boolean {
-    return this.connected && !!this.proc;
+    return this.connected && !!this.proc && !isChildExited(this.proc);
   }
 
-  /** Disconnect and kill GDB process */
-  disconnect(): void {
-    if (this.proc) {
-      try {
-        this.proc.stdin?.write("quit\n");
-      } catch { /* ignore */ }
-      setTimeout(() => {
-        try { this.proc?.kill("SIGTERM"); } catch { /* ignore */ }
-      }, 1000);
-      this.proc = null;
+  /** True while GDB is marked inside an active running execution state. */
+  isTargetRunning(): boolean {
+    return this.targetRunning;
+  }
+
+  /** True when `set mi-async on` succeeded before `target remote`. */
+  isMiAsyncEnabled(): boolean {
+    return this.miAsyncEnabled;
+  }
+
+  /** Monotonic local session identifier (increments on every fresh GDB spawn). */
+  getSessionId(): number {
+    return this.sessionEpoch;
+  }
+
+  /** OS PID of the active GDB child process, or null when not running. */
+  getPid(): number | null {
+    return this.proc && !isChildExited(this.proc) ? (this.proc.pid ?? null) : null;
+  }
+
+  /** Last known GDB session/exit status (live if connected). */
+  getDisconnectReason(): GDBExitReason {
+    return this.isConnected() ? "connected" : this.disconnectReason;
+  }
+
+  private waitForProcessExit(proc: ChildProcess, timeoutMs: number): Promise<boolean> {
+    if (isChildExited(proc)) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        proc.removeListener("exit", onExit);
+        proc.removeListener("error", onErr);
+        resolve(ok);
+      };
+      const onExit = () => done(true);
+      const onErr = () => done(true);
+      proc.once("exit", onExit);
+      proc.once("error", onErr);
+      const timer = setTimeout(() => done(isChildExited(proc)), timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+    });
+  }
+
+  private async reapChildProcess(proc: ChildProcess, timeoutMs: number): Promise<{ exited: boolean; forcedKill: boolean }> {
+    if (isChildExited(proc)) {
+      return { exited: true, forcedKill: false };
     }
+    let forcedKill = false;
+    try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+    let exited = await this.waitForProcessExit(proc, timeoutMs);
+    if (!exited) {
+      forcedKill = true;
+      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+      exited = await this.waitForProcessExit(proc, timeoutMs);
+    }
+    return { exited, forcedKill };
+  }
+
+  /**
+   * Synchronously initiate disconnect and process reap (e.g. from dispose()).
+   * Captures `proc` before clearing `this.proc` so timeout termination actually
+   * reaches the child process, and clears `lastConnectParams` to prevent accidental
+   * auto-reconnect afterwards.
+   */
+  disconnect(): void {
+    const proc = this.proc;
+    const wasConnected = this.connected && !!proc;
+    const wasRunning = this.targetRunning;
+    this.intentionalDisconnect = true;
+    this.lastConnectParams = null;
+    this.proc = null;
     this.connected = false;
     this.outputBuffer = "";
     this.pending = null;
     this.stopEvent = null;
     this.targetRunning = false;
+    this.resumeAfterHostCommand = false;
+    this.clearSessionTransportState();
+    this.notifyStateListeners();
+    if (wasConnected) {
+      this.disconnectReason = "forced_exit";
+    }
+    if (proc) {
+      try {
+        if (!wasRunning) {
+          proc.stdin?.write("quit\n");
+        }
+      } catch { /* ignore */ }
+      const termTimer = setTimeout(() => {
+        if (isChildExited(proc)) return;
+        try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+        const killTimer = setTimeout(() => {
+          if (isChildExited(proc)) return;
+          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+        }, 1000);
+        if (typeof killTimer.unref === "function") killTimer.unref();
+      }, 1000);
+      if (typeof termTimer.unref === "function") termTimer.unref();
+    }
+  }
+
+  /**
+   * Serialized, graceful GDB client teardown:
+   * sends `detach` (so RSP uses `$D` rather than `$vKill`/`$k`) before `quit`,
+   * then waits for process exit with bounded `SIGTERM`/`SIGKILL` escalation.
+   * Never issues `$vKill`/`$k` by skipping `quit` when `detach` fails/times out,
+   * and never falls back to auto-reconnect.
+   */
+  async disconnectGracefully(options: GDBDisconnectOptions = {}): Promise<GDBDisconnectResult> {
+    const detach = options.detach ?? true;
+    const timeoutMs = Math.max(100, options.timeoutMs ?? 3000);
+
+    const run = this.queue.then(
+      () => this.disconnectGracefullyUnqueued(detach, timeoutMs),
+      () => this.disconnectGracefullyUnqueued(detach, timeoutMs)
+    );
+    this.queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async disconnectGracefullyUnqueued(detach: boolean, timeoutMs: number): Promise<GDBDisconnectResult> {
+    this.disconnecting = true;
+    this.notifyStateListeners();
+    try {
+      return await this.disconnectGracefullyImpl(detach, timeoutMs);
+    } finally {
+      this.disconnecting = false;
+      this.clearSessionTransportState();
+      this.notifyStateListeners();
+    }
+  }
+
+  private async disconnectGracefullyImpl(detach: boolean, timeoutMs: number): Promise<GDBDisconnectResult> {
+    const warnings: string[] = [];
+    const proc = this.proc;
+    const wasConnected = this.connected && !!proc;
+    this.intentionalDisconnect = true;
+    this.lastConnectParams = null;
+
+    if (!wasConnected || !proc) {
+      let processExited = true;
+      let forcedKill = false;
+      if (proc && !isChildExited(proc)) {
+        const reaped = await this.reapChildProcess(proc, timeoutMs);
+        processExited = reaped.exited;
+        forcedKill = reaped.forcedKill;
+      }
+      this.proc = null;
+      this.connected = false;
+      this.outputBuffer = "";
+      this.pending = null;
+      this.stopEvent = null;
+      this.targetRunning = false;
+      this.resumeAfterHostCommand = false;
+      const reason = this.disconnectReason;
+      const cleanPrior = reason === "idle" || reason === "clean_detached_exit";
+      return {
+        success: cleanPrior && processExited,
+        detached: reason === "clean_detached_exit",
+        quitSent: false,
+        processExited,
+        forcedKill,
+        exitReason: reason,
+        warnings,
+        ...(cleanPrior ? {} : { error: `GDB was not connected (reason: ${reason})` }),
+      };
+    }
+
+    if (this.targetRunning) {
+      warnings.push("Target is still marked running inside GDB; cannot write detach/quit to blocked stdin cleanly.");
+      const reaped = await this.reapChildProcess(proc, timeoutMs);
+      this.proc = null;
+      this.connected = false;
+      this.outputBuffer = "";
+      this.pending = null;
+      this.stopEvent = null;
+      this.targetRunning = false;
+      this.resumeAfterHostCommand = false;
+      this.disconnectReason = reaped.exited ? "forced_exit" : "disconnect_failed";
+      return {
+        success: false,
+        detached: false,
+        quitSent: false,
+        processExited: reaped.exited,
+        forcedKill: reaped.forcedKill,
+        exitReason: this.disconnectReason,
+        warnings,
+        error: "Cannot detach cleanly while GDB is blocked in synchronous running state",
+      };
+    }
+
+    let detached = false;
+    let remoteLost = false;
+    let detachError: string | undefined;
+
+    if (detach) {
+      try {
+        const rawDetach = await this.sendCommand("detach", timeoutMs);
+        logRaw("gdb", "detach", rawDetach);
+        if (GDBClient.REMOTE_LOSS_PATTERNS.some((p) => p.test(rawDetach))) {
+          detached = false;
+          remoteLost = true;
+          detachError = `Remote connection lost during detach: ${this.cleanMI(rawDetach) || "remote closed"}`;
+        } else if (rawDetach.trim() === "") {
+          detached = false;
+          detachError = "GDB did not answer `detach` within timeout";
+        } else if (rawDetach.includes("^error")) {
+          const errMatch = rawDetach.match(/\^error,msg="([^"]*)"/);
+          detached = false;
+          detachError = `GDB detach failed: ${errMatch ? errMatch[1] : this.cleanMI(rawDetach)}`;
+        } else {
+          detached = true;
+        }
+      } catch (err) {
+        detached = false;
+        detachError = `GDB detach failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    let quitSent = false;
+    let processExited = isChildExited(proc);
+    let forcedKill = false;
+
+    if (!processExited) {
+      if (detached) {
+        // Send `quit` ONLY after `detach` succeeded so GDB does not emit `$vKill`/`$k`
+        // against an attached remote target.
+        try {
+          log("[GDB] > quit");
+          proc.stdin?.write("quit\n");
+          quitSent = true;
+        } catch (err) {
+          warnings.push(`Failed to write quit to GDB stdin: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        processExited = await this.waitForProcessExit(proc, Math.min(timeoutMs, 1500));
+        if (!processExited) {
+          warnings.push("GDB did not exit cleanly after quit; escalating signal termination.");
+          const reaped = await this.reapChildProcess(proc, Math.min(timeoutMs, 1500));
+          processExited = reaped.exited;
+          forcedKill = true;
+        }
+      } else {
+        // Detach failed/timed out: terminate local GDB directly rather than sending `quit`
+        // (which triggers `$vKill`/`$k` while still attached).
+        warnings.push("Skipped `quit` because `detach` did not confirm clean target detach; terminating local GDB process.");
+        const reaped = await this.reapChildProcess(proc, Math.min(timeoutMs, 1500));
+        processExited = reaped.exited;
+        forcedKill = reaped.forcedKill;
+      }
+    }
+
+    this.proc = null;
+    this.connected = false;
+    this.outputBuffer = "";
+    this.pending = null;
+    this.stopEvent = null;
+    this.targetRunning = false;
+    this.resumeAfterHostCommand = false;
+
+    if (remoteLost) {
+      this.disconnectReason = "remote_lost";
+    } else if (detached && processExited && !forcedKill) {
+      this.disconnectReason = "clean_detached_exit";
+    } else if (!processExited) {
+      this.disconnectReason = "disconnect_failed";
+    } else {
+      this.disconnectReason = "forced_exit";
+    }
+
+    const success = detach && detached && processExited && !remoteLost && !forcedKill;
+    const error = detachError ?? (!processExited ? "GDB process did not confirm exit" : undefined);
+
+    return {
+      success,
+      detached,
+      quitSent,
+      processExited,
+      forcedKill,
+      exitReason: this.disconnectReason,
+      warnings,
+      ...(error ? { error } : {}),
+    };
   }
 
   // ── Internal ─────────────────────────────────────────────────────
@@ -526,33 +1297,115 @@ export class GDBClient {
   private handleOutput(text: string): void {
     this.outputBuffer += text;
 
-    // Detect stop events from GDB/MI async notifications
-    // *stopped,reason="breakpoint-hit",bkptno="1",...
-    // *stopped,reason="end-stepping-range",...
-    // *stopped,reason="signal-received",signal-name="SIGTRAP",...
-    const stopMatch = text.match(/\*stopped,reason="([^"]*)"/);
-    if (stopMatch) {
-      this.stopEvent = this.formatStopReason(text);
-      this.targetRunning = false;
-      log(`[GDB] Stop event: ${this.stopEvent}`);
+    // Parse MI2 output strictly line-by-line across chunk boundaries so split
+    // pipes never miss `*stopped`, `*running`, or `<token>^result` records, and
+    // late responses from timed-out prior tokens never resolve a newer command.
+    this.lineRemainder += text;
+    const lines = this.lineRemainder.split("\n");
+    this.lineRemainder = lines.pop() ?? "";
+
+    let stateChanged = false;
+
+    for (const rawLine of lines) {
+      const line = rawLine.replace(/\r$/, "");
+      if (!line) continue;
+
+      // Async remote-loss detection (e.g. GDB server socket closed while target running,
+      // including MinGW/Windows GDB's `warning: Exception condition detected on fd <N>`
+      // or unexpected `=thread-group-exited` when not intentionally detaching)
+      if (
+        this.connected &&
+        (GDBClient.REMOTE_LOSS_PATTERNS.some((p) => p.test(line)) ||
+          (!this.intentionalDisconnect && line.startsWith("=thread-group-exited")))
+      ) {
+        log(`[GDB] Async remote loss observed: ${line.slice(0, 120)}`);
+        this.connected = false;
+        this.targetRunning = false;
+        this.lastConnectParams = null;
+        if (!this.intentionalDisconnect) {
+          this.disconnectReason = "remote_lost";
+        }
+        this.settlePending();
+        stateChanged = true;
+        continue;
+      }
+
+      // Async execution-state notifications
+      if (line.startsWith("*running")) {
+        if (!this.targetRunning) {
+          if (!this.pending?.waitForStop) {
+            this.runEpoch++;
+          }
+          this.targetRunning = true;
+          stateChanged = true;
+        }
+        continue;
+      }
+
+      if (line.startsWith("*stopped")) {
+        const formatted = this.formatStopReason(line);
+        // Ignore duplicate identical *stopped notifications for an already-settled epoch
+        const isDuplicateStop =
+          !this.targetRunning &&
+          !this.pending?.waitForStop &&
+          this.runEpoch > 0 &&
+          this.lastStopEpoch === this.runEpoch;
+        if (!isDuplicateStop) {
+          this.targetRunning = false;
+          this.stopEvent = formatted;
+          this.lastStopEpoch = this.runEpoch;
+          log(`[GDB] Stop event: ${this.stopEvent}`);
+          if (this.pending?.waitForStop) {
+            this.pending.sawStopAfterSend = true;
+          }
+          stateChanged = true;
+        }
+        if (this.pending && this.pending.waitForStop && this.pending.sawResult && this.pending.sawStopAfterSend) {
+          this.settlePending();
+        }
+        continue;
+      }
+
+      // Tokenized MI result records: `<token>^(done|error|running|exit|connected)...`
+      const resultMatch = line.match(/^(\d+)\^(done|error|running|exit|connected)(.*)$/);
+      if (resultMatch) {
+        const tok = parseInt(resultMatch[1], 10);
+        const kind = resultMatch[2];
+        const rest = resultMatch[3] ?? "";
+
+        // 1. Out-of-band `-exec-interrupt` result record (never clobbers `this.pending`)
+        if (this.pendingInterrupt && tok === this.pendingInterrupt.token) {
+          this.pendingInterrupt.acked = true;
+          if (kind === "error") {
+            const errMatch = rest.match(/msg="([^"]*)"/);
+            this.pendingInterrupt.error = errMatch ? errMatch[1] : rest || "interrupt error";
+          }
+          stateChanged = true;
+          continue;
+        }
+
+        // 2. Active command result record (strict token match ignores late prior responses!)
+        const p = this.pending;
+        if (p && tok === p.token && !p.sawResult) {
+          p.sawResult = true;
+          if (kind === "running") {
+            if (!p.sawStopAfterSend) {
+              this.targetRunning = true;
+              stateChanged = true;
+            }
+            if (!p.waitForStop || p.sawStopAfterSend) {
+              this.settlePending();
+            }
+          } else {
+            this.settlePending();
+          }
+        }
+      }
     }
 
-    const p = this.pending;
-    if (!p) return;
-
-    // Resolve only on THIS command's result record, identified by the token
-    // we prefixed it with. Anything else in the buffer — startup banners,
-    // stray prompts, async notifications — is not an answer to our question.
-    if (!p.sawResult && new RegExp(`^${p.token}\\^(done|error|running|exit|connected)`, "m").test(this.outputBuffer)) {
-      p.sawResult = true;
-      const running = new RegExp(`^${p.token}\\^running`, "m").test(this.outputBuffer);
-      // A run command's `^running` means "started", not "finished". Keep
-      // waiting for the *stopped notification so callers of step/continue see
-      // the target's actual resting state rather than racing it.
-      if (!(p.waitForStop && running)) return this.settlePending();
+    if (stateChanged) {
+      this.notifyStateListeners();
     }
-
-    if (p.sawResult && p.waitForStop && this.stopEvent) this.settlePending();
   }
 
   /** Hand the accumulated buffer to whoever is waiting and clear the slot. */
@@ -606,7 +1459,7 @@ export class GDBClient {
     return parts.join(" ");
   }
 
-  private sendCommand(cmd: string, timeout: number, waitForStop = false): Promise<string> {
+  private sendCommand(cmd: string, timeout: number, waitForStop = false, runEpochAtSend = this.runEpoch): Promise<string> {
     return new Promise((resolve, reject) => {
       if (!this.proc?.stdin) {
         reject("GDB process not available");
@@ -615,7 +1468,14 @@ export class GDBClient {
 
       const token = ++this.tokenCounter;
       this.outputBuffer = "";
-      this.pending = { token, resolve, waitForStop, sawResult: false };
+      this.pending = {
+        token,
+        resolve,
+        waitForStop,
+        sawResult: false,
+        sawStopAfterSend: false,
+        runEpochAtSend,
+      };
 
       // Record in history
       this.history.push(`> ${cmd}`);
@@ -631,7 +1491,7 @@ export class GDBClient {
       this.proc.stdin.write(`${token}${sep}${cmd}\n`);
 
       // Timeout
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.pending?.token === token) {
           this.pending = null;
           const partial = this.outputBuffer;
@@ -643,6 +1503,7 @@ export class GDBClient {
           resolve(partial); // Return what we have, don't reject
         }
       }, timeout);
+      if (typeof timer.unref === "function") timer.unref();
     });
   }
 

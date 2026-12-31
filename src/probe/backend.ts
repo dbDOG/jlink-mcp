@@ -60,6 +60,146 @@ export interface GDBServerInfo {
   rttControlBlockAddress?: number;
 }
 
+/**
+ * Cortex-M4 DEMCR (0xE000EDFC) bit definitions (ARMv7-M ARM C1.6.5 / CMSIS core_cm4.h).
+ *
+ * Ownership boundary for halt-mode SWD/GDB session cleanup:
+ * - Bit 0 (VC_CORERESET): armed by J-Link AT32/Cortex-M InitTarget scripts and reset
+ *   strategies; owned by this debug session and cleared via read-modify-write so a
+ *   subsequent target reset does not halt at Reset_Handler with no debugger attached.
+ * - Bits [10:4] (VC_MMERR..VC_HARDERR): not armed by jlink-mcp; preserved unchanged.
+ * - Bits [19:16] (MON_EN/MON_PEND/MON_STEP/MON_REQ): DebugMonitor firmware state;
+ *   never owned by halt-mode SWD sessions and MUST be preserved unchanged.
+ * - Bit 24 (TRCENA): global DWT/ITM enable gating DWT->CYCCNT; MUST be preserved
+ *   unchanged (never forced on, never cleared).
+ */
+export const DEMCR_ADDR = 0xe000edfc;
+export const DEMCR_VC_CORERESET_MASK = 0x00000001;
+export const DEMCR_FAULT_VC_MASK = 0x000007f0;
+export const DEMCR_MON_MASK = 0x000f0000;
+export const DEMCR_TRCENA_MASK = 0x01000000;
+export const DEMCR_SESSION_OWNED_CLEAR_MASK = DEMCR_VC_CORERESET_MASK;
+
+export interface DemcrDisarmState {
+  /** Pre-attach hardware DEMCR cannot be observed before J-Link Connect/InitTarget runs. */
+  preAttachRaw: "unknown";
+  /** Post-attach DEMCR if explicitly captured prior to cleanup, otherwise "unknown". */
+  postAttachObserved: string | "unknown";
+  /** DEMCR value read immediately before RMW cleanup, or "unknown" if read failed. */
+  beforeCleanup: string | "unknown";
+  /** Bitmask of session-owned bits cleared via RMW (0x00000001 = VC_CORERESET). */
+  clearMask: string;
+  /** Target DEMCR value (beforeCleanup & ~clearMask), or "unknown" if pre-read failed. */
+  targetValue: string | "unknown";
+  /** Whether a write to DEMCR was actually issued (false if read failed or no owned bits were armed). */
+  writePerformed: boolean;
+  /** DEMCR value observed after cleanup (post-write readback, or pre-read when write skipped), or "unknown". */
+  afterCleanup: string | "unknown";
+  /** Whether DEMCR.TRCENA (bit 24) remained identical from beforeCleanup to afterCleanup (null if unverified). */
+  trcenaPreserved: boolean | null;
+  /** Whether all non-owned bits outside clearMask remained identical (null if unverified). */
+  nonOwnedBitsPreserved: boolean | null;
+}
+
+export interface DisarmDebugOptions {
+  /** Skip internal halt() when the caller has already halted and verified the target. */
+  skipHalt?: boolean;
+  /** Read back registers after writes and distinguish critical trap bits from read-only bits. */
+  verifyReadBack?: boolean;
+  /** Use low-overhead word-wide writes + batch word readback and capability checks. */
+  fastBatch?: boolean;
+  /** Explicit reconnect override for fastBatch paths (defaults to false in fastBatch). */
+  allowReconnect?: boolean;
+  /** Explicit GDB command throttle override in ms (defaults to 0 in fastBatch). */
+  throttleMs?: number;
+  /** Optional post-attach DEMCR snapshot captured earlier in the same session, if available. */
+  postAttachDemcr?: number;
+}
+
+export interface DisarmDebugResult {
+  ok: boolean;
+  detail: string;
+  haltedVerified?: boolean;
+  writeFailures?: string[];
+  verifyFailures?: string[];
+  readOnlyWarnings?: string[];
+  demcrState?: DemcrDisarmState;
+}
+
+export interface GDBServerStopResult {
+  success: boolean;
+  attempted: boolean;
+  exited: boolean;
+  forcedKill: boolean;
+  message: string;
+}
+
+export interface StartGDBServerOptions {
+  /** Maximum launch attempts for this call (must be an integer in [1, 5]). */
+  maxAttempts?: number;
+  /** Startup readiness timeout per attempt in ms. */
+  readyTimeoutMs?: number;
+  /** Delay between retry attempts in ms (only when maxAttempts > 1). */
+  retryDelayMs?: number;
+  /** Grace window to wait for natural process exit after a fatal output line. */
+  errorExitGraceMs?: number;
+  /** Enable SEGGER `-log` output to a unique file. */
+  seggerLog?: boolean;
+  /** Directory for SEGGER `-log` files (implies seggerLog=true unless seggerLog=false). */
+  logDir?: string;
+}
+
+export type GDBServerStartupFailureKind =
+  | "invalid_config"
+  | "arg_error"
+  | "port_in_use"
+  | "target_error"
+  | "probe_busy"
+  | "probe_not_found"
+  | "exited_early"
+  | "spawn_error"
+  | "timeout"
+  | "cleanup_failed";
+
+export interface GDBServerAttemptDiagnostics {
+  attempt: number;
+  pid?: number;
+  args: string[];
+  seggerLogPath?: string;
+  startedAt: string;
+  elapsedMs: number;
+  status: "ready" | GDBServerStartupFailureKind;
+  failureReason?: string;
+  exitCode: number | null;
+  exitSignal: string | null;
+  stdout: string;
+  stderr: string;
+  milestones: {
+    listeningOnPort: boolean;
+    connectingToTarget: boolean;
+    waitingForGdb: boolean;
+  };
+  cleanup: {
+    attempted: boolean;
+    exited: boolean;
+    forcedKill: boolean;
+    error?: string;
+  };
+}
+
+export interface GDBServerLaunchDiagnostics {
+  exe: string;
+  maxAttempts: number;
+  seggerLogEnabled: boolean;
+  startedAt: string;
+  finishedAt?: string;
+  outcome: "running" | "ready" | "failed" | "invalid_config";
+  failureKind?: GDBServerStartupFailureKind;
+  failureReason?: string;
+  seggerLogPaths: string[];
+  attempts: GDBServerAttemptDiagnostics[];
+}
+
 export interface ProbeStatus {
   state: ProbeState;
   probeType: ProbeType;
@@ -82,19 +222,26 @@ export type ProbeType = "jlink" | "openocd" | "blackmagic" | "probe-rs";
  */
 export interface GdbBridge {
   isConnected(): boolean;
-  command(cmd: string, timeout?: number): Promise<{
+  isTargetRunning?(): boolean;
+  getDisconnectReason?(): string;
+  getSessionId?(): number;
+  getPid?(): number | null;
+  command(
+    cmd: string,
+    timeout?: number,
+    options?: { allowReconnect?: boolean; throttleMs?: number }
+  ): Promise<{
     success: boolean;
     output: string;
     error?: string;
     stopReason?: string;
   }>;
   /**
-   * Stop a running target out-of-band.
+   * Stop a running target without blocking on the synchronous command queue.
    *
-   * Separate from `command` because it cannot go through the command channel:
-   * with a synchronous remote, GDB blocks while the target runs and stops
-   * reading stdin entirely, so a halt typed as a command is never seen.
-   * Optional so alternative bridges need not implement it.
+   * Uses asynchronous MI (`-exec-interrupt`) when `mi-async` is active before
+   * `target remote`, and never uses `proc.kill("SIGINT")` on Windows (where
+   * libuv translates SIGINT into TerminateProcess).
    */
   interrupt?(timeout?: number): Promise<{
     success: boolean;
@@ -319,9 +466,130 @@ export abstract class ProbeBackend {
 
   // ── GDB Server ───────────────────────────────────────────────────
 
-  abstract startGDBServer(): Promise<{ success: boolean; message: string }>;
+  abstract startGDBServer(options?: StartGDBServerOptions): Promise<{ success: boolean; message: string }>;
   abstract stopGDBServer(): { success: boolean; message: string };
+  /**
+   * Stop the GDB server and await OS termination confirmation when supported.
+   * Backends managing child processes should override this so callers do not
+   * declare probe release before the child exits.
+   */
+  async stopGDBServerAndWait(_timeoutMs?: number): Promise<GDBServerStopResult> {
+    const wasRunning = this.isGDBServerRunning();
+    const r = this.stopGDBServer();
+    return {
+      success: r.success,
+      attempted: wasRunning,
+      exited: true,
+      forcedKill: false,
+      message: r.message,
+    };
+  }
+
+  /**
+   * Resume the target without blocking an attached GDB client stdin loop.
+   * J-Link implements this via `monitor go` when GDB is connected.
+   */
+  async resumeNonBlocking(): Promise<CommandResult> {
+    return {
+      success: false,
+      rawOutput: "",
+      output: "",
+      error: `${this.displayName} does not support non-blocking monitor resume`,
+    };
+  }
+
+  /**
+   * Option-aware non-blocking resume helper. Defaults to resumeNonBlocking().
+   */
+  async resumeNonBlockingWithOptions(
+    _options?: { allowReconnect?: boolean; throttleMs?: number; timeoutMs?: number }
+  ): Promise<CommandResult> {
+    return this.resumeNonBlocking();
+  }
+
+  /**
+   * Option-aware halt helper. Defaults to halt().
+   */
+  async haltWithOptions(
+    _options?: { allowReconnect?: boolean; throttleMs?: number; timeoutMs?: number }
+  ): Promise<CommandResult> {
+    return this.halt();
+  }
+
+  /**
+   * Option-aware clearBreakpoints helper. Defaults to clearBreakpoints().
+   */
+  async clearBreakpointsWithOptions(
+    _options?: { allowReconnect?: boolean; throttleMs?: number; timeoutMs?: number }
+  ): Promise<CommandResult> {
+    return this.clearBreakpoints();
+  }
+
+  /**
+   * Probe whether the CPU core is halted without mutating run state.
+   * Returns `undefined` when observability is unavailable.
+   */
+  async verifyHalted(): Promise<boolean | undefined> {
+    return undefined;
+  }
+
+  /**
+   * Low-overhead option-aware verifyHalted variant. Defaults to verifyHalted().
+   */
+  async verifyHaltedWithOptions(
+    _options?: { allowReconnect?: boolean; throttleMs?: number }
+  ): Promise<boolean | undefined> {
+    return this.verifyHalted();
+  }
+
+  /**
+   * Write a 32-bit word with explicit GDB command options when supported.
+   * Defaults to writeMemory().
+   */
+  async writeMemoryWithOptions(
+    address: number,
+    value: number,
+    _options?: { allowReconnect?: boolean; throttleMs?: number }
+  ): Promise<CommandResult> {
+    return this.writeMemory(address, value);
+  }
+
+  /**
+   * Batch 32-bit word read helper returning parsed words in address order.
+   * Default implementation falls back to 4-byte readMemory() calls.
+   */
+  async readWordsWithOptions(
+    address: number,
+    wordCount: number,
+    _options?: { allowReconnect?: boolean; throttleMs?: number }
+  ): Promise<{ success: boolean; words: number[]; rawOutput: string; error?: string }> {
+    const words: number[] = [];
+    const outputs: string[] = [];
+    for (let i = 0; i < wordCount; i++) {
+      const r = await this.readMemory(address + i * 4, 4);
+      if (r.rawOutput) outputs.push(r.rawOutput);
+      const bytes = r.success
+        ? this.parseMemoryDump(r.rawOutput || r.output)
+            .map((d) => d.hex)
+            .join(" ")
+            .split(/\s+/)
+            .filter(Boolean)
+        : [];
+      if (!r.success || bytes.length < 4) {
+        return {
+          success: false,
+          words,
+          rawOutput: outputs.join("\n"),
+          error: r.error || `Failed to read 32-bit word at 0x${(address + i * 4).toString(16)}`,
+        };
+      }
+      words.push(parseLittleEndian32(bytes, 0));
+    }
+    return { success: true, words, rawOutput: outputs.join("\n") };
+  }
+
   abstract isGDBServerRunning(): boolean;
+  getLastGDBServerDiagnostics(): GDBServerLaunchDiagnostics | null { return null; }
 
   /**
    * Is the probe's own software installed and runnable?
@@ -354,6 +622,21 @@ export abstract class ProbeBackend {
 
   /** Get configured probe serial number, if any */
   getSerialNumber(): string | undefined { return undefined; }
+
+  /** Return active target/transport/probe settings for validation and reporting. */
+  getConnectionConfig(): {
+    device: string;
+    interface?: string;
+    speedKHz?: number;
+    serialNumber?: string;
+    gdbPort: number;
+  } {
+    return {
+      device: this.getDeviceName(),
+      serialNumber: this.getSerialNumber(),
+      gdbPort: this.getGDBServerStatus().gdbPort,
+    };
+  }
 
   /** Set probe serial number at runtime (for multi-probe setups) */
   setSerialNumber(_serialNumber: string | undefined): void { /* unsupported by default */ }
@@ -551,36 +834,55 @@ export abstract class ProbeBackend {
   }
 
   /**
-   * Disarm the Cortex-M debug hardware so the target is left bootable.
+   * Disarm the Cortex-M debug hardware so the target is left bootable without
+   * clobbering firmware-owned trace/counter or DebugMonitor state.
    *
-   * A breakpoint comparator left armed in the Flash Patch and Breakpoint unit
-   * re-triggers on every subsequent run. With no debugger attached the debug
-   * event escalates to HardFault, and the CPU parks in its fault handler
-   * permanently — inherited by every later session, and not cleared by a
-   * probe-issued reset, which by design leaves the debug block alone so a
-   * debugger keeps control across target resets.
-   *
-   * Zeroing the comparators is the part that matters. FP_CTRL.ENABLE is
-   * re-enabled by the J-Link DLL on every attach, so disabling the unit is
-   * not durable on its own — it is only safe while the comparators are clear.
-   *
-   * Best-effort: this runs during teardown, where failing to tidy up must not
-   * prevent the caller from disconnecting.
+   * Ownership & safety boundaries:
+   * - FPB comparators (`FP_COMP0..7`) & `FP_CTRL` and DWT comparator functions
+   *   (`DWT_FUNCTION0..3`) are cleared so left-armed hardware breakpoints and
+   *   watchpoints do not survive reset and escalate to HardFault once detached.
+   *   Note: halt-mode sessions do not currently track pre-attach firmware
+   *   ownership of individual FPB/DWT comparator slots.
+   * - `DWT_CTRL` (`0xE0001000`) is READ-ONLY here (only to inspect `NUMCOMP` in
+   *   `fastBatch` mode). Neither `DWT_CTRL` (`CYCCNTENA`) nor `DWT_CYCCNT`
+   *   (`0xE0001004`) is ever written or reset.
+   * - `DEMCR` (`0xE000EDFC`) is NEVER unconditionally zeroed and NEVER masked
+   *   with `0x000FFFFF`. It is updated via strict read-modify-write clearing
+   *   ONLY session-owned `VC_CORERESET` (`bit 0`), preserving `TRCENA` (`bit 24`),
+   *   `MON_*` (`bits [19:16]`), fault vector-catch bits (`bits [10:4]`), and all
+   *   other bits. Read, write, or readback failures never fall back to zeroing.
    */
-  async disarmDebugState(): Promise<{ ok: boolean; detail: string }> {
-    // Halt first. Every write below goes through the debug channel, and a
-    // synchronous remote refuses commands outright while the target runs —
-    // so on a running target this whole routine was rejected, write by write,
-    // and reported "debug hardware disarmed" anyway:
-    //
-    //   [GDB] > (refused, target running) set {unsigned int}0xe0002008 = 0x0
-    //   [GDB] > (refused, target running) set {unsigned int}0xe000200c = 0x0
-    //   ... every comparator, then FP_CTRL and DEMCR
-    //
-    // Teardown is exactly when the target is running, so that was the normal
-    // case, not an edge one: the "leave the target bootable" guarantee had
-    // never actually held over a live session.
-    await this.halt();
+  async disarmDebugState(options?: DisarmDebugOptions): Promise<DisarmDebugResult> {
+    const fmtHex32 = (v: number) => `0x${(v >>> 0).toString(16).padStart(8, "0")}`;
+    const clearMask = DEMCR_SESSION_OWNED_CLEAR_MASK;
+    const postAttachObserved: string | "unknown" =
+      options?.postAttachDemcr !== undefined ? fmtHex32(options.postAttachDemcr) : "unknown";
+
+    // Halt first unless caller already halted & verified inside a single teardown critical section.
+    // Every write below goes through the debug channel, and a synchronous remote refuses
+    // commands outright while the target runs.
+    const haltedVerified = true;
+    if (!options?.skipHalt) {
+      const haltRes = await this.halt();
+      if (!haltRes.success) {
+        return {
+          ok: false,
+          haltedVerified: false,
+          detail: `could not halt core before disarming debug state: ${haltRes.error || haltRes.output || "halt failed"}`,
+          demcrState: {
+            preAttachRaw: "unknown",
+            postAttachObserved,
+            beforeCleanup: "unknown",
+            clearMask: fmtHex32(clearMask),
+            targetValue: "unknown",
+            writePerformed: false,
+            afterCleanup: "unknown",
+            trcenaPreserved: null,
+            nonOwnedBitsPreserved: null,
+          },
+        };
+      }
+    }
 
     // FP_COMP0..7. Cortex-M4's FPB has up to six code comparators plus two
     // literal ones, and the register file is contiguous — stopping at six
@@ -590,29 +892,332 @@ export abstract class ProbeBackend {
     // DWT_FUNCTION0..3 at 0xE0001028 + 0x10*n. A DWT watchpoint traps exactly
     // like a breakpoint and survives a reset exactly as durably, so clearing
     // only the FPB leaves half the problem in place.
+    // Note: DWT_CTRL (0xE0001000) and DWT_CYCCNT (0xE0001004) are NEVER written.
     const dwtFunctions = Array.from({ length: 4 }, (_, i) => 0xe0001028 + i * 0x10);
 
-    const writes: [number, number, string][] = [
-      ...fpComparators.map((a, i) => [a, 0x00000000, `FP_COMP${i}`] as [number, number, string]),
-      ...dwtFunctions.map((a, i) => [a, 0x00000000, `DWT_FUNCTION${i}`] as [number, number, string]),
-      // KEY=1, ENABLE=0. The key bit is required for any write to take.
-      [0xe0002000, 0x00000002, "FP_CTRL"],
-      // Clears every vector-catch enable, which can trap just as durably.
-      [0xe000edfc, 0x00000000, "DEMCR"],
+    // Each entry records `criticalMask` covering writable debug-enable / trap bits
+    // so post-write verification ignores architecture read-only capability bits
+    // (e.g. FP_CTRL NUM_CODE/NUM_LIT or DWT_FUNCTIONn LNK1ENA) while catching any
+    // armed comparator or write rejection. DEMCR is handled separately via RMW.
+    const writes: Array<{
+      addr: number;
+      value: number;
+      name: string;
+      criticalMask: number;
+      expectedMasked: number;
+      group: "fpb" | "dwt" | "fp_ctrl";
+      slotIndex?: number;
+    }> = [
+      ...fpComparators.map((addr, i) => ({
+        addr,
+        value: 0x00000000,
+        name: `FP_COMP${i}`,
+        criticalMask: 0x00000001, // ENABLE bit
+        expectedMasked: 0x00000000,
+        group: "fpb" as const,
+        slotIndex: i,
+      })),
+      ...dwtFunctions.map((addr, i) => ({
+        addr,
+        value: 0x00000000,
+        name: `DWT_FUNCTION${i}`,
+        criticalMask: 0x0000000f, // FUNCTION[3:0]; upper capability bits (e.g. LNK1ENA=0x200) are RO
+        expectedMasked: 0x00000000,
+        group: "dwt" as const,
+        slotIndex: i,
+      })),
+      // KEY=1, ENABLE=0. KEY is WO/RAZ and NUM_CODE/NUM_LIT bits are RO.
+      {
+        addr: 0xe0002000,
+        value: 0x00000002,
+        name: "FP_CTRL",
+        criticalMask: 0x00000001, // ENABLE bit
+        expectedMasked: 0x00000000,
+        group: "fp_ctrl" as const,
+      },
     ];
 
-    const failed: string[] = [];
-    for (const [addr, value, name] of writes) {
+    const fastBatch = options?.fastBatch === true;
+    const cmdOpts = {
+      allowReconnect: options?.allowReconnect ?? false,
+      throttleMs: options?.throttleMs ?? (fastBatch ? 0 : undefined),
+    };
+
+    const writeFailures: string[] = [];
+    const verifyFailures: string[] = [];
+    const readOnlyWarnings: string[] = [];
+
+    // Helper to read a single 32-bit word via the active channel without side effects.
+    const readSingleWord = async (addr: number): Promise<number | null> => {
       try {
-        const r = await this.writeMemory(addr, value);
-        if (!r.success) failed.push(name);
+        if (fastBatch) {
+          const r = await this.readWordsWithOptions(addr, 1, cmdOpts);
+          if (!r.success || r.words.length < 1) return null;
+          return r.words[0] >>> 0;
+        }
+        const rd = await this.readMemory(addr, 4);
+        if (!rd.success) return null;
+        const bytes = this.parseMemoryDump(rd.rawOutput)
+          .map((d) => d.hex)
+          .join(" ")
+          .split(/\s+/)
+          .filter(Boolean);
+        if (bytes.length < 4) return null;
+        return parseLittleEndian32(bytes, 0) >>> 0;
       } catch {
-        failed.push(name);
+        return null;
+      }
+    };
+
+    // In fastBatch mode, probe FPB/DWT implemented comparator counts (read-only) BEFORE
+    // clearing comparators so unimplemented slots (e.g. FP_COMP6..7 on <=6-comp cores
+    // or DWT_FUNCTION2..3 on 2-comp cores) do not cause false write/verify failures.
+    let implementedFpbCount: number | null = null;
+    let implementedDwtCount: number | null = null;
+    if (fastBatch) {
+      const fpCapRes = await this.readWordsWithOptions(0xe0002000, 1, cmdOpts).catch(() => null);
+      if (fpCapRes?.success && fpCapRes.words.length === 1) {
+        const fpCtrlWord = fpCapRes.words[0];
+        const numCode = ((fpCtrlWord >>> 4) & 0x0f) | (((fpCtrlWord >>> 12) & 0x07) << 4);
+        const numLit = (fpCtrlWord >>> 8) & 0x0f;
+        const total = numCode + numLit;
+        if (total > 0 && total < 8) {
+          implementedFpbCount = total;
+          readOnlyWarnings.push(`FPB capability reports ${total} comparator(s) (${numCode} code, ${numLit} lit)`);
+        }
+      }
+      const dwtCapRes = await this.readWordsWithOptions(0xe0001000, 1, cmdOpts).catch(() => null);
+      if (dwtCapRes?.success && dwtCapRes.words.length === 1) {
+        const numComp = (dwtCapRes.words[0] >>> 28) & 0x0f;
+        if (numComp > 0 && numComp < 4) {
+          implementedDwtCount = numComp;
+          readOnlyWarnings.push(`DWT capability reports ${numComp} comparator(s)`);
+        }
       }
     }
-    return failed.length
-      ? { ok: false, detail: `could not disarm ${failed.join(", ")}` }
-      : { ok: true, detail: "debug hardware disarmed" };
+
+    const activeWrites = writes.filter((entry) => {
+      if (entry.group === "fpb" && implementedFpbCount !== null && entry.slotIndex! >= implementedFpbCount) {
+        readOnlyWarnings.push(`${entry.name} skipped (beyond FPB implemented count ${implementedFpbCount})`);
+        return false;
+      }
+      if (entry.group === "dwt" && implementedDwtCount !== null && entry.slotIndex! >= implementedDwtCount) {
+        readOnlyWarnings.push(`${entry.name} skipped (beyond DWT implemented count ${implementedDwtCount})`);
+        return false;
+      }
+      return true;
+    });
+
+    const wroteRegs: typeof writes = [];
+    for (const entry of activeWrites) {
+      try {
+        const r = fastBatch
+          ? await this.writeMemoryWithOptions(entry.addr, entry.value, cmdOpts)
+          : await this.writeMemory(entry.addr, entry.value);
+        if (!r.success) {
+          writeFailures.push(entry.name);
+        } else {
+          wroteRegs.push(entry);
+        }
+      } catch {
+        writeFailures.push(entry.name);
+      }
+    }
+
+    // Safe DEMCR read-modify-write: clear ONLY session-owned VC_CORERESET (bit 0).
+    // Preserve TRCENA (bit 24), DebugMonitor bits [19:16], fault VC bits [10:4], and
+    // all other non-owned bits. On read/write failure, NEVER fall back to writing 0.
+    const demcrState: DemcrDisarmState = {
+      preAttachRaw: "unknown",
+      postAttachObserved,
+      beforeCleanup: "unknown",
+      clearMask: fmtHex32(clearMask),
+      targetValue: "unknown",
+      writePerformed: false,
+      afterCleanup: "unknown",
+      trcenaPreserved: null,
+      nonOwnedBitsPreserved: null,
+    };
+
+    const demcrBefore = await readSingleWord(DEMCR_ADDR);
+    let demcrTarget: number | null = null;
+    let demcrWriteFailed = false;
+
+    if (demcrBefore === null) {
+      writeFailures.push("DEMCR (read failed; refused unsafe zero write)");
+    } else {
+      demcrState.beforeCleanup = fmtHex32(demcrBefore);
+      demcrTarget = (demcrBefore & ~clearMask) >>> 0;
+      demcrState.targetValue = fmtHex32(demcrTarget);
+
+      if (demcrTarget !== demcrBefore) {
+        try {
+          const r = fastBatch
+            ? await this.writeMemoryWithOptions(DEMCR_ADDR, demcrTarget, cmdOpts)
+            : await this.writeMemory(DEMCR_ADDR, demcrTarget);
+          if (!r.success) {
+            demcrWriteFailed = true;
+            writeFailures.push("DEMCR");
+          } else {
+            demcrState.writePerformed = true;
+          }
+        } catch {
+          demcrWriteFailed = true;
+          writeFailures.push("DEMCR");
+        }
+      } else {
+        // No session-owned capture bits are armed; preserve DEMCR without an unnecessary write.
+        demcrState.afterCleanup = fmtHex32(demcrBefore);
+        demcrState.trcenaPreserved = true;
+        demcrState.nonOwnedBitsPreserved = true;
+      }
+    }
+
+    const checkWord = (entry: typeof writes[number], actual: number) => {
+      if (((actual & entry.criticalMask) >>> 0) !== entry.expectedMasked) {
+        verifyFailures.push(
+          `${entry.name}=0x${actual.toString(16).padStart(8, "0")} (armed bits still set)`
+        );
+      } else {
+        const residual = (actual & ~entry.criticalMask) >>> 0;
+        if (residual !== 0) {
+          readOnlyWarnings.push(
+            `${entry.name}=0x${actual.toString(16).padStart(8, "0")} (read-only/reserved bits preserved; enable bits cleared)`
+          );
+        }
+      }
+    };
+
+    if (options?.verifyReadBack) {
+      if (fastBatch) {
+        const fpbEntries = wroteRegs
+          .filter((e) => e.group === "fpb")
+          .sort((a, b) => a.slotIndex! - b.slotIndex!);
+        const otherEntries = wroteRegs.filter((e) => e.group !== "fpb");
+
+        if (fpbEntries.length > 0) {
+          const contiguous = fpbEntries.every((e, idx) => e.slotIndex === idx);
+          if (contiguous) {
+            const batch = await this.readWordsWithOptions(0xe0002008, fpbEntries.length, cmdOpts).catch((err) => ({
+              success: false,
+              words: [] as number[],
+              rawOutput: "",
+              error: err instanceof Error ? err.message : String(err),
+            }));
+            if (!batch.success || batch.words.length < fpbEntries.length) {
+              for (const entry of fpbEntries) {
+                verifyFailures.push(`${entry.name} (batch readback failed)`);
+              }
+            } else {
+              fpbEntries.forEach((entry, idx) => checkWord(entry, batch.words[idx]));
+            }
+          } else {
+            for (const entry of fpbEntries) {
+              const single = await this.readWordsWithOptions(entry.addr, 1, cmdOpts).catch(() => null);
+              if (!single?.success || single.words.length < 1) {
+                verifyFailures.push(`${entry.name} (readback failed)`);
+              } else {
+                checkWord(entry, single.words[0]);
+              }
+            }
+          }
+        }
+
+        for (const entry of otherEntries) {
+          try {
+            const single = await this.readWordsWithOptions(entry.addr, 1, cmdOpts);
+            if (!single.success || single.words.length < 1) {
+              verifyFailures.push(`${entry.name} (readback failed)`);
+              continue;
+            }
+            checkWord(entry, single.words[0]);
+          } catch {
+            verifyFailures.push(`${entry.name} (readback error)`);
+          }
+        }
+      } else {
+        for (const entry of wroteRegs) {
+          try {
+            const rd = await this.readMemory(entry.addr, 4);
+            if (!rd.success) {
+              verifyFailures.push(`${entry.name} (readback failed)`);
+              continue;
+            }
+            const bytes = this.parseMemoryDump(rd.rawOutput)
+              .map((d) => d.hex)
+              .join(" ")
+              .split(/\s+/)
+              .filter(Boolean);
+            if (bytes.length < 4) {
+              verifyFailures.push(`${entry.name} (readback unparseable)`);
+              continue;
+            }
+            const actual = parseLittleEndian32(bytes, 0);
+            checkWord(entry, actual);
+          } catch {
+            verifyFailures.push(`${entry.name} (readback error)`);
+          }
+        }
+      }
+
+      // Verify DEMCR RMW post-write state (never requires full DEMCR === 0).
+      if (demcrBefore !== null && demcrTarget !== null && !demcrWriteFailed && demcrState.writePerformed) {
+        const demcrAfter = await readSingleWord(DEMCR_ADDR);
+        if (demcrAfter === null) {
+          verifyFailures.push("DEMCR (readback failed)");
+        } else {
+          demcrState.afterCleanup = fmtHex32(demcrAfter);
+          const ownedCleared = ((demcrAfter & clearMask) >>> 0) === 0;
+          const expectedPreserved = (demcrBefore & ~clearMask) >>> 0;
+          const actualPreserved = (demcrAfter & ~clearMask) >>> 0;
+          const nonOwnedPreserved = actualPreserved === expectedPreserved;
+          const trcenaPreserved =
+            ((demcrAfter & DEMCR_TRCENA_MASK) >>> 0) === ((demcrBefore & DEMCR_TRCENA_MASK) >>> 0);
+          demcrState.trcenaPreserved = trcenaPreserved;
+          demcrState.nonOwnedBitsPreserved = nonOwnedPreserved;
+
+          if (!ownedCleared) {
+            verifyFailures.push(
+              `DEMCR=${fmtHex32(demcrAfter)} (session-owned VC_CORERESET still armed)`
+            );
+          } else if (!nonOwnedPreserved) {
+            verifyFailures.push(
+              `DEMCR=${fmtHex32(demcrAfter)} (expected ${fmtHex32(demcrTarget)}; non-owned bits mutated from ${fmtHex32(demcrBefore)})`
+            );
+          }
+        }
+      }
+    }
+
+    const ok = writeFailures.length === 0 && verifyFailures.length === 0;
+    const problems: string[] = [];
+    if (writeFailures.length) problems.push(`could not disarm ${writeFailures.join(", ")}`);
+    if (verifyFailures.length) problems.push(`verify failed for ${verifyFailures.join(", ")}`);
+    const demcrNote =
+      demcrBefore !== null && demcrTarget !== null
+        ? demcrState.writePerformed
+          ? `DEMCR ${demcrState.beforeCleanup}->${demcrState.afterCleanup !== "unknown" ? demcrState.afterCleanup : demcrState.targetValue} (clearMask=${demcrState.clearMask})`
+          : `DEMCR=${demcrState.beforeCleanup} unchanged (clearMask=${demcrState.clearMask} already clear)`
+        : "";
+    const okParts = [
+      demcrNote,
+      readOnlyWarnings.length > 0 ? `read-only bits preserved: ${readOnlyWarnings.join("; ")}` : "",
+    ].filter(Boolean);
+    const detail = ok
+      ? okParts.length > 0
+        ? `debug hardware disarmed (${okParts.join("; ")})`
+        : "debug hardware disarmed"
+      : problems.join("; ");
+
+    return {
+      ok,
+      detail,
+      haltedVerified,
+      demcrState,
+      ...(writeFailures.length ? { writeFailures } : {}),
+      ...(verifyFailures.length ? { verifyFailures } : {}),
+      ...(readOnlyWarnings.length ? { readOnlyWarnings } : {}),
+    };
   }
 
   /** Read fault registers and decode them (ARM Cortex-M specific) */

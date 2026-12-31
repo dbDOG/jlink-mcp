@@ -12,6 +12,25 @@ const { build, toIntelHex, FIXTURE } = require(path.join(FIXTURE_DIR, "build-fix
 
 const HEX_PATH = path.join(FIXTURE_DIR, "fixture.hex");
 
+/** Normalize CRLF checkout endings to LF while preserving any lone CR bytes so corrupt records still fail. */
+function normalizeCrlf(text: string): string {
+  return text.replace(/\r\n/g, "\n");
+}
+
+function parseIntelHexRecords(text: string): string[] {
+  return normalizeCrlf(text).trimEnd().split("\n");
+}
+
+function validateIntelHexRecords(text: string): void {
+  const lines = parseIntelHexRecords(text);
+  for (const line of lines) {
+    assert.match(line, /^:[0-9A-F]+$/, `malformed record: ${JSON.stringify(line)}`);
+    const bytes = line.slice(1).match(/../g)!.map((b) => parseInt(b, 16));
+    const sum = bytes.reduce((a, b) => (a + b) & 0xff, 0);
+    assert.equal(sum, 0, `bad checksum: ${line}`);
+  }
+}
+
 describe("HIL fixture image", () => {
   const rom: Buffer = build();
 
@@ -20,7 +39,7 @@ describe("HIL fixture image", () => {
     // source of truth and this test is what stops the two drifting apart.
     // If this fails: re-run `node test/hil/fixture/build-fixture.js`.
     const onDisk = fs.readFileSync(HEX_PATH, "utf8");
-    assert.equal(toIntelHex(rom), onDisk, "fixture.hex is stale — regenerate it");
+    assert.equal(normalizeCrlf(onDisk), toIntelHex(rom), "fixture.hex is stale — regenerate it");
   });
 
   test("vector table has a valid stack pointer in RAM", () => {
@@ -93,24 +112,33 @@ describe("HIL fixture image", () => {
 
 describe("Intel HEX encoding", () => {
   test("records carry a valid checksum", () => {
-    for (const line of fs.readFileSync(HEX_PATH, "utf8").trim().split("\n")) {
-      assert.match(line, /^:[0-9A-F]+$/, `malformed record: ${line}`);
-      const bytes = line.slice(1).match(/../g)!.map((b) => parseInt(b, 16));
-      const sum = bytes.reduce((a, b) => (a + b) & 0xff, 0);
-      assert.equal(sum, 0, `bad checksum: ${line}`);
-    }
+    validateIntelHexRecords(fs.readFileSync(HEX_PATH, "utf8"));
   });
 
   test("terminates with an EOF record", () => {
-    const lines = fs.readFileSync(HEX_PATH, "utf8").trim().split("\n");
+    const lines = parseIntelHexRecords(fs.readFileSync(HEX_PATH, "utf8"));
     assert.equal(lines[lines.length - 1], ":00000001FF");
   });
 
   test("declared record lengths match their payloads", () => {
-    for (const line of fs.readFileSync(HEX_PATH, "utf8").trim().split("\n")) {
+    for (const line of parseIntelHexRecords(fs.readFileSync(HEX_PATH, "utf8"))) {
       const bytes = line.slice(1).match(/../g)!.map((b) => parseInt(b, 16));
       // count, addr_hi, addr_lo, type, ...data, checksum
       assert.equal(bytes.length, bytes[0] + 5, `length mismatch: ${line}`);
     }
+  });
+
+  test("CRLF normalization accepts Windows line endings without masking checksum or lone-CR corruption", () => {
+    const lfHex = toIntelHex(build());
+    const crlfHex = lfHex.replace(/\n/g, "\r\n");
+    assert.doesNotThrow(() => validateIntelHexRecords(crlfHex));
+
+    // Corrupt a single payload byte: checksum MUST still fail
+    const badByteHex = lfHex.replace(":1000000000", ":1000000001");
+    assert.throws(() => validateIntelHexRecords(badByteHex), /bad checksum/);
+
+    // Stray bare CR inside a record MUST still fail format validation
+    const strayCrHex = lfHex.replace(":00000001FF", ":0000\r0001FF");
+    assert.throws(() => validateIntelHexRecords(strayCrHex), /malformed record/);
   });
 });

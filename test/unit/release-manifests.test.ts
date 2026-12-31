@@ -92,11 +92,27 @@ describe("shipped configs are portable", () => {
     });
   }
 
-  test("the example config uses the published package, not a build path", () => {
-    // Someone pasting this into a client has not built anything.
+  test("the example config launches the source-built fork bundle, not upstream npx", () => {
+    // This fork (0.8.0-fwdbg.2, 49 tools) is distributed source-only and
+    // is NOT published to npm; `npx jlink-mcp` would silently pull upstream
+    // v0.8.0 (48 tools, missing DEMCR RMW and Windows MI async interrupt).
     const entry = Object.values(read("mcp-config.json").mcpServers)[0] as any;
-    assert.equal(entry.command, "npx");
-    assert.ok(entry.args.includes(pkg.name), "should launch the published package");
+    assert.equal(entry.command, "node", "mcp-config.json must launch via node");
+    assert.notEqual(entry.command, "npx", "mcp-config.json must not invoke npx");
+    assert.ok(Array.isArray(entry.args) && entry.args.length === 1, "args must specify a single standalone.js entrypoint");
+    const entrypoint = String(entry.args[0]);
+    assert.ok(
+      entrypoint.endsWith("/out/mcp/standalone.js"),
+      `expected portable source-build entrypoint ending with /out/mcp/standalone.js, got ${JSON.stringify(entrypoint)}`
+    );
+    assert.ok(
+      entrypoint.startsWith("<PATH_TO_WORKSPACE>/"),
+      `expected portable <PATH_TO_WORKSPACE>/ template placeholder, got ${JSON.stringify(entrypoint)}`
+    );
+    assert.ok(
+      !entry.args.some((a: unknown) => typeof a === "string" && /\bnpx\b/i.test(a)),
+      "mcp-config.json args must not pull upstream package via npx"
+    );
   });
 });
 

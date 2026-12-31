@@ -179,8 +179,19 @@ describe("disarmDebugState", () => {
   // inherits a target that will not boot.
   class Recorder extends StubBackend {
     writes: [number, number][] = [];
+    demcrValue = 0x01000001; // TRCENA=1 + VC_CORERESET=1
+    async readMemory(address: number) {
+      const val = address === 0xe000edfc ? this.demcrValue : 0;
+      const b0 = (val & 0xff).toString(16).padStart(2, "0");
+      const b1 = ((val >>> 8) & 0xff).toString(16).padStart(2, "0");
+      const b2 = ((val >>> 16) & 0xff).toString(16).padStart(2, "0");
+      const b3 = ((val >>> 24) & 0xff).toString(16).padStart(2, "0");
+      const raw = `${address.toString(16).toUpperCase().padStart(8, "0")} = ${b0} ${b1} ${b2} ${b3}  ....`;
+      return { success: true, rawOutput: raw, output: raw };
+    }
     async writeMemory(address: number, value: number) {
       this.writes.push([address, value]);
+      if (address === 0xe000edfc) this.demcrValue = value >>> 0;
       return { success: true, rawOutput: '', output: '' };
     }
   }
@@ -219,10 +230,14 @@ describe("disarmDebugState", () => {
     assert.equal(w?.[1], 0x2);
   });
 
-  test("clears DEMCR so vector catches do not trap either", async () => {
+  test("clears DEMCR.VC_CORERESET via RMW while preserving TRCENA", async () => {
     const b = new Recorder();
-    await b.disarmDebugState();
-    assert.equal(b.writes.find(([a]) => a === 0xe000edfc)?.[1], 0);
+    const res = await b.disarmDebugState({ verifyReadBack: true });
+    assert.equal(res.ok, true);
+    assert.equal(b.writes.find(([a]) => a === 0xe000edfc)?.[1], 0x01000000);
+    assert.equal(res.demcrState?.beforeCleanup, "0x01000001");
+    assert.equal(res.demcrState?.afterCleanup, "0x01000000");
+    assert.equal(res.demcrState?.trcenaPreserved, true);
   });
 
   test("clears comparators before disabling the unit", async () => {
